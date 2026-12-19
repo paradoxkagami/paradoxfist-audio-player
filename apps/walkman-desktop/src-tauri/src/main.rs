@@ -2,8 +2,11 @@
 
 mod player;
 
+use base64::Engine;
 use directories::ProjectDirs;
 use player::{OutputConfig, PlaybackSnapshot, PlayerEngine};
+use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::State;
@@ -17,6 +20,121 @@ use walkman_output::AudioDeviceInfo;
 struct AppState {
     engine: PlayerEngine,
     db: Mutex<LibraryDb>,
+}
+
+#[derive(Serialize)]
+struct SkinInfo {
+    available: bool,
+    icons: HashMap<String, String>,
+    cassette_shells: Vec<String>,
+    reel_frame_count: usize,
+}
+
+fn find_skin_root() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("skins").join("wm1");
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let cwd_skin = PathBuf::from("skins").join("wm1");
+    if cwd_skin.is_dir() {
+        return Some(cwd_skin);
+    }
+    None
+}
+
+fn file_to_data_uri(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:{};base64,{}", mime, b64))
+}
+
+#[tauri::command]
+fn get_skin_info() -> SkinInfo {
+    let Some(root) = find_skin_root() else {
+        return SkinInfo {
+            available: false,
+            icons: HashMap::new(),
+            cassette_shells: Vec::new(),
+            reel_frame_count: 0,
+        };
+    };
+
+    let mut icons = HashMap::new();
+    for key in [
+        "hr_mark",
+        "default_cover",
+        "vinyl_banner",
+        "btn_play",
+        "btn_next",
+        "btn_prev",
+        "btn_shuffle",
+        "btn_repeat_all",
+        "btn_repeat_one",
+        "ic_folder",
+    ] {
+        let p = root.join(format!("{}.png", key));
+        if let Some(uri) = file_to_data_uri(&p) {
+            icons.insert(key.to_string(), uri);
+        }
+    }
+
+    let mut cassette_shells = Vec::new();
+    for sh in [
+        "metal_master",
+        "metal",
+        "ucx_s",
+        "ucx",
+        "duad",
+        "jhf",
+        "ahf",
+        "bhf",
+        "chf",
+    ] {
+        if root.join("cassette").join(format!("{}.jpg", sh)).is_file() {
+            cassette_shells.push(sh.to_string());
+        }
+    }
+
+    let mut reel_frame_count = 0usize;
+    let reel_dir = root.join("reels").join("metal_master");
+    if let Ok(entries) = std::fs::read_dir(&reel_dir) {
+        reel_frame_count = entries.filter_map(|e| e.ok()).count();
+    }
+
+    SkinInfo {
+        available: true,
+        icons,
+        cassette_shells,
+        reel_frame_count,
+    }
+}
+
+#[tauri::command]
+fn get_skin_asset(rel_path: String) -> Option<String> {
+    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.starts_with('\\') {
+        return None;
+    }
+    let root = find_skin_root()?;
+    let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !full.is_file() {
+        return None;
+    }
+    file_to_data_uri(&full)
 }
 
 #[tauri::command]
@@ -157,6 +275,8 @@ fn main() {
             db: Mutex::new(db),
         })
         .invoke_handler(tauri::generate_handler![
+            get_skin_info,
+            get_skin_asset,
             list_devices,
             get_state,
             get_tracks,

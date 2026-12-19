@@ -35,6 +35,135 @@ let dspState = {
 let latestSnapshot = null;
 let cassetteAngle = 0;
 
+// External NW-WM1 + Sony Walkman Cassette skin cache (loaded from skins/wm1/)
+let skinInfo = { available: false, icons: {}, cassette_shells: [], reel_frame_count: 0 };
+let selectedCassetteOverride = "auto";
+const shellImageCache = {};
+const reelFramesCache = {}; // { metal_master: Image[], other: Image[], chf: Image[] }
+let reelFrameFloat = 0;
+
+const CASSETTE_LABELS = {
+  auto: "自动 (按音质)",
+  metal_master: "METAL MASTER",
+  metal: "METAL",
+  ucx_s: "UCX-S",
+  ucx: "UCX",
+  duad: "DUAD",
+  jhf: "JHF",
+  ahf: "AHF",
+  bhf: "BHF",
+  chf: "CHF",
+};
+
+function pickCassetteShellName(track) {
+  if (selectedCassetteOverride !== "auto") return selectedCassetteOverride;
+  if (!track) return "metal_master";
+  if (track.is_dsd) return "metal_master";
+  if (track.sample_rate >= 176400) return "metal";
+  if (track.sample_rate >= 88200) return "ucx_s";
+  if (track.bits_per_sample >= 24) return "ucx";
+  if (["FLAC", "WAV", "ALAC", "AIFF"].includes(track.codec)) return "duad";
+  if (track.bitrate_kbps >= 256) return "jhf";
+  if (track.bitrate_kbps >= 192) return "ahf";
+  if (track.bitrate_kbps >= 128) return "bhf";
+  return "chf";
+}
+
+function reelTypeForShell(shellName) {
+  if (shellName === "metal_master") return "metal_master";
+  if (shellName === "chf") return "chf";
+  return "other";
+}
+
+function loadImageFromUri(uri) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = uri;
+  });
+}
+
+async function ensureCassetteShellLoaded(shellName) {
+  if (!skinInfo.available || !skinInfo.cassette_shells.includes(shellName)) return null;
+  if (shellImageCache[shellName] !== undefined) return shellImageCache[shellName];
+  shellImageCache[shellName] = null; // mark loading
+  const uri = await invoke("get_skin_asset", { relPath: `cassette/${shellName}.jpg` });
+  if (uri) {
+    shellImageCache[shellName] = await loadImageFromUri(uri);
+  }
+  return shellImageCache[shellName];
+}
+
+async function ensureReelFramesLoaded(reelType) {
+  if (!skinInfo.available || skinInfo.reel_frame_count <= 0) return null;
+  if (reelFramesCache[reelType] !== undefined) return reelFramesCache[reelType];
+  reelFramesCache[reelType] = []; // mark loading
+  const loaded = [];
+  for (let i = 0; i < skinInfo.reel_frame_count; i++) {
+    const num = String(i).padStart(2, "0");
+    const uri = await invoke("get_skin_asset", { relPath: `reels/${reelType}/${num}.jpg` });
+    if (uri) {
+      const img = await loadImageFromUri(uri);
+      if (img) loaded.push(img);
+    }
+  }
+  reelFramesCache[reelType] = loaded;
+  return loaded;
+}
+
+async function loadSkinPack() {
+  try {
+    skinInfo = await invoke("get_skin_info");
+    if (!skinInfo.available) return;
+
+    // Apply NW-WM1 Vinyl Processor illustration
+    if (skinInfo.icons.vinyl_banner) {
+      const vImg = document.getElementById("vinyl-banner-img");
+      vImg.src = skinInfo.icons.vinyl_banner;
+      vImg.style.display = "block";
+    }
+    // Apply NW-WM1 transport icons
+    if (skinInfo.icons.btn_prev) {
+      document.getElementById("btn-prev").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_prev}" alt="Prev" />`;
+    }
+    if (skinInfo.icons.btn_next) {
+      document.getElementById("btn-next").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_next}" alt="Next" />`;
+    }
+    if (skinInfo.icons.btn_shuffle) {
+      document.getElementById("btn-shuffle").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_shuffle}" alt="Shuffle" />`;
+    }
+    if (skinInfo.icons.btn_repeat_all) {
+      document.getElementById("btn-repeat").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_repeat_all}" alt="Repeat" />`;
+    }
+
+    // Build Sony 9-shell cassette selector bar
+    const picker = document.getElementById("cassette-picker");
+    picker.innerHTML = "";
+    const choices = ["auto", ...skinInfo.cassette_shells];
+    choices.forEach((key) => {
+      const btn = document.createElement("button");
+      btn.className = "cassette-chip" + (key === selectedCassetteOverride ? " active" : "");
+      btn.textContent = CASSETTE_LABELS[key] || key.toUpperCase();
+      btn.addEventListener("click", () => {
+        selectedCassetteOverride = key;
+        picker.querySelectorAll(".cassette-chip").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const targetShell = pickCassetteShellName(latestSnapshot?.track);
+        ensureCassetteShellLoaded(targetShell);
+        ensureReelFramesLoaded(reelTypeForShell(targetShell));
+      });
+      picker.appendChild(btn);
+    });
+
+    // Preload Metal Master shell & reel frames in background for instant cassette view
+    ensureCassetteShellLoaded("metal_master");
+    ensureReelFramesLoaded("metal_master");
+  } catch (e) {
+    console.warn("loadSkinPack skipped:", e);
+  }
+}
+
 function fmtTime(ms) {
   const sec = Math.max(0, Math.floor((ms || 0) / 1000));
   const m = Math.floor(sec / 60);
@@ -291,13 +420,20 @@ async function pollSnapshot() {
       document.getElementById("cassette-spec").textContent = fmtSpec(snap.track);
 
       let bHtml = "";
-      if (snap.track.is_hires) bHtml += `<span class="hr-logo">Hi-Res AUDIO</span>`;
+      if (snap.track.is_hires) {
+        if (skinInfo.available && skinInfo.icons.hr_mark) {
+          bHtml += `<img class="hr-mark-img" src="${skinInfo.icons.hr_mark}" alt="Hi-Res AUDIO" />`;
+        } else {
+          bHtml += `<span class="hr-logo">Hi-Res AUDIO</span>`;
+        }
+      }
       if (snap.track.is_dsd) bHtml += `<span class="hr-logo">DSD DIRECT</span>`;
       badgesEl.innerHTML = bHtml;
     }
 
-    if (snap.cover_data_uri) {
-      if (coverImg.src !== snap.cover_data_uri) coverImg.src = snap.cover_data_uri;
+    const coverSrc = snap.cover_data_uri || (skinInfo.available ? skinInfo.icons.default_cover : null);
+    if (coverSrc) {
+      if (coverImg.src !== coverSrc) coverImg.src = coverSrc;
       coverImg.style.display = "block";
       placeholder.style.display = "none";
     } else {
@@ -351,9 +487,58 @@ function drawCassette() {
         ? Math.min(1, Math.max(0, snap.position_ms / snap.duration_ms))
         : 0.25;
 
-    if (playing) cassetteAngle -= 0.035;
+    if (playing) {
+      cassetteAngle -= 0.035;
+      reelFrameFloat += 0.32;
+    }
 
-    // Shell edition by audio quality
+    // Authentic Sony Walkman photographic cassette rendering when skins/wm1/ is loaded
+    const shellName = pickCassetteShellName(track);
+    if (skinInfo.available && skinInfo.cassette_shells.includes(shellName)) {
+      const shellImg = shellImageCache[shellName];
+      if (shellImg === undefined) {
+        ensureCassetteShellLoaded(shellName);
+      }
+      const rType = reelTypeForShell(shellName);
+      const rFrames = reelFramesCache[rType];
+      if (rFrames === undefined) {
+        ensureReelFramesLoaded(rType);
+      }
+      if (shellImg) {
+        ctx.clearRect(0, 0, W, H);
+        ctx.save();
+        // Rotate Sony's 720x1280 portrait cassette 90 deg CCW -> 1280x720 landscape deck
+        ctx.translate(0, H);
+        ctx.rotate(-Math.PI / 2);
+        const sx = H / 720;
+        const sy = W / 1280;
+        ctx.scale(sx, sy);
+        ctx.drawImage(shellImg, 0, 0, 720, 1280);
+        // Composite Sony's exact spinning reel strip at CassetteTapeAxis.FRAME = (240, 286, 175, 792)
+        if (rFrames && rFrames.length > 0) {
+          const fIdx = Math.floor(reelFrameFloat) % rFrames.length;
+          ctx.drawImage(rFrames[fIdx], 240, 286, 175, 792);
+        }
+        ctx.restore();
+
+        // Subtle gold track title ribbon on the upper label zone
+        if (track) {
+          ctx.save();
+          ctx.fillStyle = "rgba(10, 10, 14, 0.58)";
+          roundRect(ctx, 130, 26, W - 260, 32, 8);
+          ctx.fill();
+          ctx.fillStyle = "#f2d57e";
+          ctx.font = "600 15px 'Microsoft YaHei UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(`${track.title.slice(0, 36)}  ·  ${CASSETTE_LABELS[shellName] || shellName.toUpperCase()}`, W / 2, 47);
+          ctx.restore();
+        }
+        requestAnimationFrame(drawCassette);
+        return;
+      }
+    }
+
+    // Fallback: procedural obsidian-gold cassette when skins/wm1/ is absent
     const isDsd = track && track.is_dsd;
     const isHires = track && track.is_hires;
     const shellGrad = ctx.createLinearGradient(0, 0, W, H);
@@ -671,6 +856,9 @@ async function bootstrap() {
       invoke("toggle_pause");
     }
   });
+
+  // Load optional external NW-WM1 + Sony Cassette skin assets
+  await loadSkinPack();
 
   // Load initial backend state, devices & tracks
   await loadDevices();

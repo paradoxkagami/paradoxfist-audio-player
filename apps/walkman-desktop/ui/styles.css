@@ -442,6 +442,65 @@ html, body {
   letter-spacing: 1px;
 }
 
+.hr-mark-img {
+  height: 24px;
+  width: auto;
+  border-radius: 3px;
+  box-shadow: 0 2px 8px rgba(212, 175, 55, 0.3);
+}
+
+.vinyl-banner {
+  display: none;
+  width: 100%;
+  max-height: 92px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border-gold);
+  margin-bottom: 10px;
+}
+
+.cassette-picker {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 768px;
+}
+
+.cassette-chip {
+  background: #15151d;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 14px;
+  padding: 4px 10px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.cassette-chip:hover {
+  color: var(--text);
+}
+
+.cassette-chip.active {
+  background: rgba(212, 175, 55, 0.22);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+  font-weight: 600;
+}
+
+.skin-btn-icon {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.ctl-mini .skin-btn-icon {
+  width: 16px;
+  height: 16px;
+}
+
 .track-meta {
   flex: 1;
   min-width: 0;
