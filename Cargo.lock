@@ -2362,6 +2362,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "paradoxfist-decode"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "symphonia",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "paradoxfist-desktop"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "directories",
+ "env_logger",
+ "log",
+ "paradoxfist-decode",
+ "paradoxfist-dsp",
+ "paradoxfist-library",
+ "paradoxfist-output",
+ "ringbuf",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+]
+
+[[package]]
+name = "paradoxfist-dsp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "paradoxfist-library"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "lofty",
+ "rusqlite",
+ "serde",
+ "thiserror 2.0.21",
+ "walkdir",
+]
+
+[[package]]
+name = "paradoxfist-output"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "paradoxfist-dsp",
+ "ringbuf",
+ "rubato",
+ "serde",
+ "thiserror 2.0.21",
+ "wasapi",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4129,68 +4191,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkman-decode"
-version = "0.1.0"
-dependencies = [
- "serde",
- "symphonia",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "walkman-desktop"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "directories",
- "env_logger",
- "log",
- "ringbuf",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "walkman-decode",
- "walkman-dsp",
- "walkman-library",
- "walkman-output",
-]
-
-[[package]]
-name = "walkman-dsp"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "walkman-library"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "lofty",
- "rusqlite",
- "serde",
- "thiserror 2.0.21",
- "walkdir",
-]
-
-[[package]]
-name = "walkman-output"
-version = "0.1.0"
-dependencies = [
- "log",
- "ringbuf",
- "rubato",
- "serde",
- "thiserror 2.0.21",
- "walkman-dsp",
- "wasapi",
- "windows 0.58.0",
 ]
 
 [[package]]

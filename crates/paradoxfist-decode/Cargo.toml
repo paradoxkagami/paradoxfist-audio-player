@@ -1,0 +1,9 @@
+[package]
+name = "paradoxfist-decode"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+symphonia = { version = "0.5", features = ["all"] }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }

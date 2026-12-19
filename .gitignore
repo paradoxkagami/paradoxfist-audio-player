@@ -1,6 +1,6 @@
 /target/
 **/target/
-apps/walkman-desktop/src-tauri/gen/
+apps/paradoxfist-desktop/src-tauri/gen/
 *.db
 *.db-wal
 *.db-shm

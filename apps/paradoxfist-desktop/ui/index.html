@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ParadoxFist Audio Player</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">PF</span>
+        <div class="brand-text">
+          <div class="brand-title">PARADOXFIST</div>
+          <div class="brand-sub">AUDIO PLAYER · BIT-PERFECT ENGINE</div>
+        </div>
+      </div>
+
+      <nav class="view-tabs">
+        <button class="tab-btn active" data-view="cover">封面播放</button>
+        <button class="tab-btn" data-view="cassette">磁带机</button>
+        <button class="tab-btn" data-view="dsp">黑胶 · EQ · DAC</button>
+      </nav>
+
+      <div class="header-actions">
+        <button id="btn-open-file" class="gold-outline-btn">打开单曲</button>
+        <button id="btn-add-folder" class="gold-solid-btn">+ 导入音乐目录</button>
+        <span class="header-sep"></span>
+        <button id="btn-toggle-sidebar" class="win-ctl-btn" title="显示 / 隐藏曲库侧栏">☰</button>
+        <button id="btn-fullscreen" class="win-ctl-btn" title="全屏 / 退出全屏 (F11)">⛶ 全屏</button>
+        <button id="btn-tray" class="win-ctl-btn" title="最小化到系统托盘（后台继续播放）">⏷ 托盘</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Content -->
+    <main class="workspace">
+      <!-- Left: Library Sidebar -->
+      <aside class="library-pane">
+        <div class="library-controls">
+          <input id="search-input" type="text" placeholder="搜索歌曲 / 歌手 / 专辑..." />
+          <div class="filter-row">
+            <button class="filter-pill active" data-filter="all">全部</button>
+            <button class="filter-pill" data-filter="hires">母带 24-bit</button>
+            <button class="filter-pill" data-filter="dsd">DSD</button>
+            <button id="btn-rescan" class="icon-mini" title="刷新扫描">↻</button>
+          </div>
+        </div>
+        <div class="library-stats" id="library-stats">0 首曲目</div>
+        <div class="track-list" id="track-list">
+          <div class="empty-hint">
+            点击右上角 <b>+ 导入音乐目录</b> 或 <b>打开单曲</b><br />
+            支持 FLAC · WAV · ALAC · MP3 · DSF · DFF
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right: Active Stage -->
+      <section class="stage-pane">
+        <!-- View 1: Cover Now Playing -->
+        <div id="view-cover" class="stage-view active">
+          <div class="cover-stage">
+            <div class="artwork-wrap">
+              <div class="artwork-halo"></div>
+              <div class="artwork-box" id="artwork-box">
+                <img id="cover-img" alt="Album Cover" />
+                <div class="artwork-placeholder" id="artwork-placeholder">
+                  <span>PF</span>
+                  <small>PARADOXFIST</small>
+                </div>
+              </div>
+              <div class="badge-strip" id="badge-strip"></div>
+            </div>
+
+            <div class="track-meta">
+              <h1 id="now-title">未在播放</h1>
+              <div id="now-artist" class="meta-artist">选择一首曲目开始聆听</div>
+              <div id="now-album" class="meta-album"></div>
+              <div id="now-spec" class="meta-spec"></div>
+
+              <!-- Real-time Stereo Gold VU Meters -->
+              <div class="vu-panel">
+                <div class="vu-row">
+                  <span class="vu-ch">L</span>
+                  <div class="vu-track"><div class="vu-fill" id="vu-l"></div></div>
+                </div>
+                <div class="vu-row">
+                  <span class="vu-ch">R</span>
+                  <div class="vu-track"><div class="vu-fill" id="vu-r"></div></div>
+                </div>
+              </div>
+
+              <!-- Quick DSP Status Pills -->
+              <div class="quick-dsp-row">
+                <button id="quick-direct" class="status-chip">源码直通 OFF</button>
+                <button id="quick-vinyl" class="status-chip">黑胶引擎 OFF</button>
+                <button id="quick-eq" class="status-chip">10段 EQ OFF</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- View 2: Original Multi-Material Canvas Cassette Deck -->
+        <div id="view-cassette" class="stage-view">
+          <div class="cassette-stage">
+            <div class="cassette-canvas-wrap">
+              <canvas id="cassette-canvas" width="1280" height="720" title="双击切换全屏"></canvas>
+            </div>
+            <div class="cassette-caption">
+              <span id="cassette-title">PARADOXFIST CASSETTE DECK</span>
+              <span id="cassette-spec" class="gold-text">CERAMIC IV · DSD REFERENCE</span>
+            </div>
+            <div class="cassette-picker" id="cassette-picker"></div>
+          </div>
+        </div>
+
+        <!-- View 3: Sound Settings (Analog Vinyl Engine, 10-Band EQ, Output / DAC) -->
+        <div id="view-dsp" class="stage-view">
+          <div class="dsp-grid">
+            <!-- Output & DAC Card -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>DAC 与位精确输出</h2>
+                  <p class="card-sub">适配外置 USB DAC（WASAPI 独占 / DoP / ASIO Native DSD）</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="chk-direct" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="direct-hint">右上角开关为 <b>Bit-Perfect Direct（源码直通）</b>：开启后旁路全部 DSP 与软件音量</div>
+
+              <div class="form-grid">
+                <label>
+                  <span>输出架构</span>
+                  <select id="sel-backend">
+                    <option value="WasapiExclusive">WASAPI Exclusive（独占位精确）</option>
+                    <option value="WasapiShared">WASAPI Shared（共享混音）</option>
+                    <option value="Asio">ASIO（原生驱动 / Native DSD）</option>
+                  </select>
+                </label>
+                <label>
+                  <span>输出设备</span>
+                  <select id="sel-device"></select>
+                </label>
+                <label>
+                  <span>DSD 输出模式</span>
+                  <select id="sel-dsd-mode">
+                    <option value="DoP">DoP 硬解（WASAPI 独占 / ASIO）</option>
+                    <option value="NativeAsio">ASIO Native DSD（真 1-bit 硬解）</option>
+                    <option value="Pcm">DSD → PCM 软解（通用声卡 / 可叠加黑胶）</option>
+                  </select>
+                </label>
+                <div class="btn-align">
+                  <button id="btn-apply-output" class="gold-solid-btn">应用输出设置</button>
+                  <button id="btn-refresh-dev" class="gold-outline-btn">刷新设备</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Analog Vinyl Engine Card -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>模拟黑胶引擎（Analog Vinyl）</h2>
+                  <p class="card-sub">4 模块高精度浮点模拟声学处理（44.1 – 384 kHz）</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="chk-vinyl" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <!-- Original minimalist vector turntable illustration -->
+              <div class="vinyl-svg-banner" aria-hidden="true">
+                <svg viewBox="0 0 420 84" preserveAspectRatio="xMidYMid slice">
+                  <defs>
+                    <linearGradient id="pf-vbg" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#17161e"/>
+                      <stop offset="100%" stop-color="#0c0c10"/>
+                    </linearGradient>
+                    <linearGradient id="pf-gold" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#f5da88"/>
+                      <stop offset="100%" stop-color="#b48a22"/>
+                    </linearGradient>
+                  </defs>
+                  <rect width="420" height="84" fill="url(#pf-vbg)"/>
+                  <circle cx="118" cy="42" r="68" fill="#101016" stroke="rgba(212,175,55,0.35)" stroke-width="1.2"/>
+                  <circle cx="118" cy="42" r="56" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+                  <circle cx="118" cy="42" r="46" fill="none" stroke="rgba(212,175,55,0.14)" stroke-width="0.9"/>
+                  <circle cx="118" cy="42" r="36" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+                  <circle cx="118" cy="42" r="22" fill="url(#pf-gold)" opacity="0.88"/>
+                  <circle cx="118" cy="42" r="5" fill="#0d0d11"/>
+                  <!-- Tonearm assembly -->
+                  <circle cx="332" cy="24" r="14" fill="#1b1b24" stroke="url(#pf-gold)" stroke-width="1.5"/>
+                  <circle cx="332" cy="24" r="5" fill="url(#pf-gold)"/>
+                  <path d="M 326 30 L 214 54 L 188 46" fill="none" stroke="url(#pf-gold)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  <rect x="176" y="40" width="16" height="9" rx="2" transform="rotate(16 184 44)" fill="#e8c86a"/>
+                  <text x="234" y="24" fill="rgba(242,213,126,0.55)" font-size="9" font-family="Segoe UI, sans-serif" letter-spacing="2.2">ANALOG VINYL ENGINE</text>
+                  <text x="234" y="72" fill="rgba(160,164,180,0.55)" font-size="8.5" font-family="Segoe UI, sans-serif" letter-spacing="1.2">F64 TDF-II · 44.1–384 KHZ</text>
+                </svg>
+              </div>
+              <div class="vinyl-modes" id="vinyl-modes">
+                <button class="mode-card active" data-mode="Standard">
+                  <strong>Standard · 标准</strong>
+                  <span>全 4 模块（盘音 + 唱臂 + 唱针 + 底噪）</span>
+                </button>
+                <button class="mode-card" data-mode="ArmResonance">
+                  <strong>Arm Resonance · 唱臂共振</strong>
+                  <span>反相垂直沟槽微振与唱臂阻尼</span>
+                </button>
+                <button class="mode-card" data-mode="TurntableResonance">
+                  <strong>Turntable · 转盘共振</strong>
+                  <span>7 级级联 IIR + 12 ms 声学反馈</span>
+                </button>
+                <button class="mode-card" data-mode="SurfaceNoise">
+                  <strong>Surface Noise · 表面噪声</strong>
+                  <span>双 LFSR 模拟沟槽底噪 + 唱针微脉冲</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 10-Band Parametric Graphic EQ Card -->
+            <div class="card card-wide">
+              <div class="card-head">
+                <div>
+                  <h2>10 段参量均衡器（f64 引擎）</h2>
+                  <p class="card-sub">31 Hz – 16 kHz · ±10.0 dB（0.5 dB 步进）</p>
+                </div>
+                <div class="eq-head-right">
+                  <select id="sel-eq-preset">
+                    <option value="flat">平坦 (Flat)</option>
+                    <option value="heavy">重低音 (Heavy)</option>
+                    <option value="pop">流行 (Pop)</option>
+                    <option value="jazz">爵士 (Jazz)</option>
+                    <option value="vocal">人声 (Vocal)</option>
+                    <option value="bright">明亮 (Treble+)</option>
+                  </select>
+                  <label class="inline-check">
+                    <input type="checkbox" id="chk-auto-preamp" checked />
+                    <span>自动防削波</span>
+                  </label>
+                  <label class="switch">
+                    <input type="checkbox" id="chk-eq" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="eq-sliders" id="eq-sliders"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Signal Path Telemetry Strip -->
+        <div class="signal-bar">
+          <span class="signal-dot" id="signal-dot"></span>
+          <span class="signal-label" id="signal-path">等待播放 · 已检测本地音频设备</span>
+          <span class="error-toast" id="error-toast"></span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Transport Dock -->
+    <footer class="transport-bar">
+      <div class="seek-row">
+        <span id="time-cur" class="time-num">00:00</span>
+        <input id="seek-slider" type="range" min="0" max="1000" value="0" />
+        <span id="time-dur" class="time-num">00:00</span>
+      </div>
+      <div class="controls-row">
+        <div class="play-modes">
+          <button id="btn-shuffle" class="ctl-mini" title="随机播放">
+            <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="16 3 21 3 21 8"></polyline>
+              <line x1="4" y1="20" x2="21" y2="3"></line>
+              <polyline points="21 16 21 21 16 21"></polyline>
+              <line x1="15" y1="15" x2="21" y2="21"></line>
+              <line x1="4" y1="4" x2="9" y2="9"></line>
+            </svg>
+          </button>
+          <button id="btn-repeat" class="ctl-mini" title="列表循环">
+            <svg class="ctl-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="17 1 21 5 17 9"></polyline>
+              <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+              <polyline points="7 23 3 19 7 15"></polyline>
+              <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+            </svg>
+          </button>
+        </div>
+        <div class="play-main">
+          <button id="btn-prev" class="ctl-btn" title="上一曲">
+            <svg class="ctl-svg" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="4" y="5" width="2.6" height="14" rx="1"></rect>
+              <polygon points="19,5 9,12 19,19"></polygon>
+            </svg>
+          </button>
+          <button id="btn-play" class="ctl-play" title="播放 / 暂停">▶</button>
+          <button id="btn-next" class="ctl-btn" title="下一曲">
+            <svg class="ctl-svg" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="5,5 15,12 5,19"></polygon>
+              <rect x="17.4" y="5" width="2.6" height="14" rx="1"></rect>
+            </svg>
+          </button>
+          <button id="btn-stop" class="ctl-mini" title="停止">
+            <svg class="ctl-svg" viewBox="0 0 24 24" fill="currentColor">
+              <rect x="6" y="6" width="12" height="12" rx="2"></rect>
+            </svg>
+          </button>
+        </div>
+        <div class="vol-wrap">
+          <span class="vol-label">VOL</span>
+          <input id="vol-slider" type="range" min="0" max="100" value="100" />
+          <span id="vol-pct" class="time-num">100%</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

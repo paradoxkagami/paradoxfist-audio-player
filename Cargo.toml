@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/walkman-dsp",
-    "crates/walkman-decode",
-    "crates/walkman-output",
-    "crates/walkman-library",
-    "apps/walkman-desktop/src-tauri",
+    "crates/paradoxfist-dsp",
+    "crates/paradoxfist-decode",
+    "crates/paradoxfist-output",
+    "crates/paradoxfist-library",
+    "apps/paradoxfist-desktop/src-tauri",
 ]
 
 [workspace.package]

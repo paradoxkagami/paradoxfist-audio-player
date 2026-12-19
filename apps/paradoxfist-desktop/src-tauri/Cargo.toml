@@ -1,0 +1,22 @@
+[package]
+name = "paradoxfist-desktop"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+directories = "5"
+ringbuf = "0.4"
+base64 = "0.22"
+paradoxfist-dsp = { path = "../../../crates/paradoxfist-dsp" }
+paradoxfist-decode = { path = "../../../crates/paradoxfist-decode" }
+paradoxfist-output = { path = "../../../crates/paradoxfist-output" }
+paradoxfist-library = { path = "../../../crates/paradoxfist-library" }
