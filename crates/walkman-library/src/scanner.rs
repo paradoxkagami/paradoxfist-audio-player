@@ -1,0 +1,474 @@
+use crate::db::LibraryDb;
+use crate::{LibraryError, TrackRecord};
+use base64::Engine;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::Accessor;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+use walkdir::WalkDir;
+
+const SUPPORTED_EXTS: &[&str] = &[
+    "flac", "wav", "wave", "mp3", "m4a", "aac", "ogg", "opus", "aiff", "aif", "dsf", "dff",
+];
+
+pub fn is_supported_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let lower = e.to_ascii_lowercase();
+            SUPPORTED_EXTS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+pub fn scan_directory(db: &LibraryDb, dir: &Path) -> Result<usize, LibraryError> {
+    if let Some(s) = dir.to_str() {
+        db.add_folder(s)?;
+    }
+    let mut added_or_updated = 0usize;
+    for entry in WalkDir::new(dir)
+        .follow_links(true)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if !path.is_file() || !is_supported_audio(path) {
+            continue;
+        }
+        let path_str = match path.to_str() {
+            Some(s) => s,
+            None => continue,
+        };
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let file_size = meta.len() as i64;
+
+        if let Ok(Some((old_m, old_s))) = db.get_cached_stamp(path_str) {
+            if old_m == mtime && old_s == file_size {
+                continue;
+            }
+        }
+        if let Some(track) = parse_track_metadata(path, mtime, file_size) {
+            db.upsert_track(&track)?;
+            added_or_updated += 1;
+        }
+    }
+    Ok(added_or_updated)
+}
+
+pub fn parse_track_metadata(path: &Path, mtime: i64, file_size: i64) -> Option<TrackRecord> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fallback_title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let fallback_album = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown Album")
+        .to_string();
+
+    if ext == "dsf" || ext == "dff" {
+        return parse_dsd_metadata(path, &ext, &fallback_title, &fallback_album, mtime, file_size);
+    }
+
+    let mut title = fallback_title;
+    let mut artist = "Unknown Artist".to_string();
+    let mut album = fallback_album;
+    let mut track_no = 0u32;
+    let mut year = 0u32;
+    let mut sample_rate = 44100u32;
+    let mut bits = 16u16;
+    let mut channels = 2u16;
+    let mut bitrate_kbps = 0u32;
+    let mut duration_ms = 0u64;
+
+    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+        let props = tagged.properties();
+        duration_ms = props.duration().as_millis() as u64;
+        if let Some(sr) = props.sample_rate() {
+            sample_rate = sr;
+        }
+        if let Some(b) = props.bit_depth() {
+            bits = b as u16;
+        }
+        if let Some(ch) = props.channels() {
+            channels = ch as u16;
+        }
+        if let Some(br) = props.audio_bitrate() {
+            bitrate_kbps = br;
+        }
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(t) = tag.title() {
+                if !t.trim().is_empty() {
+                    title = t.to_string();
+                }
+            }
+            if let Some(a) = tag.artist() {
+                if !a.trim().is_empty() {
+                    artist = a.to_string();
+                }
+            }
+            if let Some(al) = tag.album() {
+                if !al.trim().is_empty() {
+                    album = al.to_string();
+                }
+            }
+            if let Some(tr) = tag.track() {
+                track_no = tr;
+            }
+            if let Some(y) = tag.year() {
+                year = y;
+            }
+        }
+    }
+
+    let is_hires = sample_rate > 48000 || bits >= 24;
+    Some(TrackRecord {
+        id: 0,
+        path: path.to_string_lossy().to_string(),
+        title,
+        artist,
+        album,
+        track_no,
+        year,
+        codec: ext.to_ascii_uppercase(),
+        sample_rate,
+        bits_per_sample: bits,
+        channels,
+        bitrate_kbps,
+        duration_ms,
+        is_dsd: false,
+        is_hires,
+        mtime,
+        file_size,
+    })
+}
+
+fn parse_dsd_metadata(
+    path: &Path,
+    ext: &str,
+    fallback_title: &str,
+    fallback_album: &str,
+    mtime: i64,
+    file_size: i64,
+) -> Option<TrackRecord> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut sample_rate = 0u32;
+    let mut channels = 2u16;
+    let mut duration_ms = 0u64;
+    let mut id3_offset = 0u64;
+
+    if ext == "dsf" {
+        if file_len < 92 {
+            return None;
+        }
+        let mut dsd = [0u8; 28];
+        file.read_exact(&mut dsd).ok()?;
+        if &dsd[0..4] != b"DSD " {
+            return None;
+        }
+        let dsd_sz = u64::from_le_bytes(dsd[4..12].try_into().ok()?);
+        id3_offset = u64::from_le_bytes(dsd[20..28].try_into().ok()?);
+        file.seek(SeekFrom::Start(dsd_sz)).ok()?;
+        let mut fmt = [0u8; 52];
+        file.read_exact(&mut fmt).ok()?;
+        if &fmt[0..4] != b"fmt " {
+            return None;
+        }
+        channels = u32::from_le_bytes(fmt[24..28].try_into().ok()?) as u16;
+        sample_rate = u32::from_le_bytes(fmt[28..32].try_into().ok()?);
+        let sample_count = u64::from_le_bytes(fmt[36..44].try_into().ok()?);
+        if sample_rate > 0 {
+            duration_ms = (sample_count * 1000) / sample_rate as u64;
+        }
+    } else {
+        if file_len < 16 {
+            return None;
+        }
+        let mut hdr = [0u8; 16];
+        file.read_exact(&mut hdr).ok()?;
+        if &hdr[0..4] != b"FRM8" || &hdr[12..16] != b"DSD " {
+            return None;
+        }
+        let form_end = file_len.min(12 + u64::from_be_bytes(hdr[4..12].try_into().ok()?));
+        let mut pos = 16u64;
+        let mut data_bytes = 0u64;
+        let mut ch_hdr = [0u8; 12];
+        while pos + 12 <= form_end {
+            file.seek(SeekFrom::Start(pos)).ok()?;
+            file.read_exact(&mut ch_hdr).ok()?;
+            let id = &ch_hdr[0..4];
+            let sz = u64::from_be_bytes(ch_hdr[4..12].try_into().ok()?);
+            let body = pos + 12;
+            if body + sz > file_len {
+                break;
+            }
+            if id == b"PROP" && sz >= 4 {
+                let mut pt = [0u8; 4];
+                file.read_exact(&mut pt).ok()?;
+                if &pt == b"SND " {
+                    let mut sp = body + 4;
+                    let pend = body + sz;
+                    while sp + 12 <= pend {
+                        file.seek(SeekFrom::Start(sp)).ok()?;
+                        file.read_exact(&mut ch_hdr).ok()?;
+                        let sid = &ch_hdr[0..4];
+                        let ssz = u64::from_be_bytes(ch_hdr[4..12].try_into().ok()?);
+                        let sbody = sp + 12;
+                        if sbody + ssz > pend {
+                            break;
+                        }
+                        if sid == b"FS  " && ssz >= 4 {
+                            let mut fs = [0u8; 4];
+                            file.read_exact(&mut fs).ok()?;
+                            sample_rate = u32::from_be_bytes(fs);
+                        } else if sid == b"CHNL" && ssz >= 2 {
+                            let mut ch = [0u8; 2];
+                            file.read_exact(&mut ch).ok()?;
+                            channels = u16::from_be_bytes(ch);
+                        }
+                        sp = sbody + ssz + (ssz & 1);
+                    }
+                }
+            } else if id == b"DSD " {
+                data_bytes = sz;
+            } else if id == b"ID3 " && sz >= 10 {
+                id3_offset = body;
+            }
+            pos = body + sz + (sz & 1);
+        }
+        if sample_rate > 0 && channels > 0 {
+            let sample_count = (data_bytes * 8) / channels as u64;
+            duration_ms = (sample_count * 1000) / sample_rate as u64;
+        }
+    }
+
+    if sample_rate < 1_000_000 {
+        return None;
+    }
+
+    let mut title = fallback_title.to_string();
+    let mut artist = "Unknown Artist".to_string();
+    let mut album = fallback_album.to_string();
+    let mut track_no = 0u32;
+    let mut year = 0u32;
+
+    if id3_offset > 0 && id3_offset + 10 < file_len {
+        if let Some(tags) = read_id3v2_text(&mut file, id3_offset, file_len - id3_offset) {
+            if let Some(v) = tags.title {
+                title = v;
+            }
+            if let Some(v) = tags.artist {
+                artist = v;
+            }
+            if let Some(v) = tags.album {
+                album = v;
+            }
+            if let Some(v) = tags.track_no {
+                track_no = v;
+            }
+            if let Some(v) = tags.year {
+                year = v;
+            }
+        }
+    }
+
+    let bitrate_kbps = ((sample_rate as u64 * channels as u64) / 1000) as u32;
+    Some(TrackRecord {
+        id: 0,
+        path: path.to_string_lossy().to_string(),
+        title,
+        artist,
+        album,
+        track_no,
+        year,
+        codec: if ext == "dsf" {
+            "DSF".into()
+        } else {
+            "DFF".into()
+        },
+        sample_rate,
+        bits_per_sample: 1,
+        channels,
+        bitrate_kbps,
+        duration_ms,
+        is_dsd: true,
+        is_hires: true,
+        mtime,
+        file_size,
+    })
+}
+
+#[derive(Default)]
+struct SimpleId3 {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    track_no: Option<u32>,
+    year: Option<u32>,
+}
+
+fn read_id3v2_text(file: &mut File, offset: u64, max_len: u64) -> Option<SimpleId3> {
+    if max_len < 10 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut hdr = [0u8; 10];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..3] != b"ID3" {
+        return None;
+    }
+    let ver = hdr[3];
+    if ver != 3 && ver != 4 {
+        return None;
+    }
+    let tag_size = (((hdr[6] & 0x7f) as u64) << 21)
+        | (((hdr[7] & 0x7f) as u64) << 14)
+        | (((hdr[8] & 0x7f) as u64) << 7)
+        | ((hdr[9] & 0x7f) as u64);
+    let end = offset + 10 + tag_size.min(max_len - 10);
+    let mut p = offset + 10;
+    let mut out = SimpleId3::default();
+    let mut fhdr = [0u8; 10];
+
+    while p + 10 <= end {
+        file.seek(SeekFrom::Start(p)).ok()?;
+        file.read_exact(&mut fhdr).ok()?;
+        if fhdr[0] == 0 {
+            break;
+        }
+        let fid = &fhdr[0..4];
+        let fsize = if ver == 4 {
+            (((fhdr[4] & 0x7f) as usize) << 21)
+                | (((fhdr[5] & 0x7f) as usize) << 14)
+                | (((fhdr[6] & 0x7f) as usize) << 7)
+                | ((fhdr[7] & 0x7f) as usize)
+        } else {
+            u32::from_be_bytes(fhdr[4..8].try_into().ok()?) as usize
+        };
+        if fsize == 0 || p + 10 + fsize as u64 > end {
+            break;
+        }
+        if matches!(
+            fid,
+            b"TIT2" | b"TPE1" | b"TALB" | b"TRCK" | b"TYER" | b"TDRC"
+        ) {
+            let mut payload = vec![0u8; fsize.min(4096)];
+            file.read_exact(&mut payload).ok()?;
+            let s = decode_id3_string(&payload);
+            if !s.is_empty() {
+                match fid {
+                    b"TIT2" => out.title = Some(s),
+                    b"TPE1" => out.artist = Some(s),
+                    b"TALB" => out.album = Some(s),
+                    b"TRCK" => {
+                        if let Some(n) = s.split('/').next().and_then(|x| x.trim().parse::<u32>().ok()) {
+                            out.track_no = Some(n);
+                        }
+                    }
+                    b"TYER" | b"TDRC" => {
+                        if let Some(y) = s.get(..4).and_then(|x| x.parse::<u32>().ok()) {
+                            out.year = Some(y);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        p += 10 + fsize as u64;
+    }
+    Some(out)
+}
+
+fn decode_id3_string(payload: &[u8]) -> String {
+    if payload.len() <= 1 {
+        return String::new();
+    }
+    let enc = payload[0];
+    let body = &payload[1..];
+    let s = match enc {
+        3 => String::from_utf8_lossy(body).to_string(),
+        1 => {
+            // UTF-16 with BOM
+            if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
+                let u16s: Vec<u16> = body[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
+                let u16s: Vec<u16> = body[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                String::from_utf8_lossy(body).to_string()
+            }
+        }
+        2 => {
+            let u16s: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        }
+        _ => body.iter().map(|&b| b as char).collect(),
+    };
+    s.trim_matches('\0').trim().to_string()
+}
+
+/// Extracts embedded cover art as a `data:image/...;base64,...` URI for UI display.
+pub fn extract_cover_data_uri(path: &Path) -> Option<String> {
+    if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            if let Some(pic) = tag.pictures().first() {
+                let mime = pic
+                    .mime_type()
+                    .map(|m| m.as_str())
+                    .unwrap_or("image/jpeg");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(pic.data());
+                return Some(format!("data:{};base64,{}", mime, b64));
+            }
+        }
+    }
+    // Fallback: folder.jpg / cover.jpg / front.jpg in the same directory
+    if let Some(dir) = path.parent() {
+        for name in ["cover.jpg", "folder.jpg", "front.jpg", "cover.png", "folder.png"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if bytes.len() <= 4 * 1024 * 1024 {
+                        let mime = if name.ends_with(".png") {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        };
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        return Some(format!("data:{};base64,{}", mime, b64));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
