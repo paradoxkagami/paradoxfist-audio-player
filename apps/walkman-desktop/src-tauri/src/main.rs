@@ -9,7 +9,9 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use tauri::State;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use walkman_dsp::DspSettings;
 use walkman_library::db::LibraryDb;
@@ -291,6 +293,99 @@ fn set_output_config(config: OutputConfig, state: State<'_, AppState>) {
     state.engine.update_output(config);
 }
 
+#[tauri::command]
+fn toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    let next = !window.is_fullscreen().map_err(|e| e.to_string())?;
+    window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn set_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
+    window.set_fullscreen(fullscreen).map_err(|e| e.to_string())?;
+    Ok(fullscreen)
+}
+
+#[tauri::command]
+fn is_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_fullscreen().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn minimize_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let play_item = MenuItem::with_id(app, "tray_toggle_pause", "播放 / 暂停", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(app, "tray_stop", "停止播放", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 WALKMAN", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &play_item, &stop_item, &sep, &quit_item])?;
+
+    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned());
+
+    let mut builder = TrayIconBuilder::with_id("walkman-tray")
+        .menu(&menu)
+        .tooltip("WALKMAN — NW-WM1 Edition")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_toggle_pause" => {
+                let state = app.state::<AppState>();
+                let snap = state.engine.snapshot();
+                match snap.state {
+                    player::PlayState::Playing => state.engine.pause(),
+                    player::PlayState::Paused => state.engine.resume(),
+                    player::PlayState::Stopped => {
+                        if let Some(t) = snap.track {
+                            state.engine.play(PathBuf::from(t.path), 0);
+                        }
+                    }
+                }
+            }
+            "tray_stop" => {
+                app.state::<AppState>().engine.stop();
+            }
+            "tray_quit" => {
+                app.state::<AppState>().engine.stop();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                show_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = tray_icon {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     env_logger::init();
     let db_path = ProjectDirs::from("com", "local", "walkman-rs")
@@ -301,6 +396,10 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            setup_system_tray(app)?;
+            Ok(())
+        })
         .manage(AppState {
             engine,
             db: Mutex::new(db),
@@ -323,6 +422,10 @@ fn main() {
             seek_to,
             set_dsp_settings,
             set_output_config,
+            toggle_fullscreen,
+            set_fullscreen,
+            is_fullscreen,
+            minimize_to_tray,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Walkman RS");

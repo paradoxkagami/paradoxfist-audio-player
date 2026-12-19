@@ -27,6 +27,10 @@
       <div class="header-actions">
         <button id="btn-open-file" class="gold-outline-btn">打开单曲</button>
         <button id="btn-add-folder" class="gold-solid-btn">+ 导入音乐目录</button>
+        <span class="header-sep"></span>
+        <button id="btn-toggle-sidebar" class="win-ctl-btn" title="显示 / 隐藏曲库侧栏">☰</button>
+        <button id="btn-fullscreen" class="win-ctl-btn" title="全屏 / 退出全屏 (F11)">⛶ 全屏</button>
+        <button id="btn-tray" class="win-ctl-btn" title="最小化到系统托盘（后台继续播放）">⏷ 托盘</button>
       </div>
     </header>
 
@@ -100,7 +104,9 @@
         <!-- View 2: Animated Walkman Cassette Tape -->
         <div id="view-cassette" class="stage-view">
           <div class="cassette-stage">
-            <canvas id="cassette-canvas" width="768" height="432"></canvas>
+            <div class="cassette-canvas-wrap">
+              <canvas id="cassette-canvas" width="1280" height="720" title="双击切换全屏"></canvas>
+            </div>
             <div class="cassette-caption">
               <span id="cassette-title">WALKMAN CASSETTE DECK</span>
               <span id="cassette-spec" class="gold-text">METAL MASTER · HI-RES</span>

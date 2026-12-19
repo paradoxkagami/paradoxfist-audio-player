@@ -529,9 +529,9 @@ function drawCassette() {
       if (shellImg) {
         ctx.clearRect(0, 0, W, H);
         ctx.save();
-        // Rotate Sony's 720x1280 portrait cassette 90 deg CCW -> 1280x720 landscape deck
-        ctx.translate(0, H);
-        ctx.rotate(-Math.PI / 2);
+        // Rotate Sony's 720x1280 portrait cassette 90 deg CW -> upright 1280x720 landscape deck
+        ctx.translate(W, 0);
+        ctx.rotate(Math.PI / 2);
         const sx = H / 720;
         const sy = W / 1280;
         ctx.scale(sx, sy);
@@ -542,28 +542,22 @@ function drawCassette() {
           ctx.drawImage(rFrames[fIdx], 240, 286, 175, 792);
         }
         ctx.restore();
-
-        // Subtle gold track title ribbon on the upper label zone
-        if (track) {
-          ctx.save();
-          ctx.fillStyle = "rgba(10, 10, 14, 0.58)";
-          roundRect(ctx, 130, 26, W - 260, 32, 8);
-          ctx.fill();
-          ctx.fillStyle = "#f2d57e";
-          ctx.font = "600 15px 'Microsoft YaHei UI', sans-serif";
-          ctx.textAlign = "center";
-          ctx.fillText(`${track.title.slice(0, 36)}  ·  ${CASSETTE_LABELS[shellName] || shellName.toUpperCase()}`, W / 2, 47);
-          ctx.restore();
-        }
         requestAnimationFrame(drawCassette);
         return;
       }
     }
 
     // Fallback: procedural obsidian-gold cassette when skins/wm1/ is absent
+    // Draw in 768x432 logical space scaled cleanly to canvas backing resolution (1280x720)
+    const LW = 768;
+    const LH = 432;
     const isDsd = track && track.is_dsd;
     const isHires = track && track.is_hires;
-    const shellGrad = ctx.createLinearGradient(0, 0, W, H);
+    ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    ctx.scale(W / LW, H / LH);
+
+    const shellGrad = ctx.createLinearGradient(0, 0, LW, LH);
     if (isDsd) {
       shellGrad.addColorStop(0, "#322710");
       shellGrad.addColorStop(0.5, "#19150c");
@@ -577,10 +571,8 @@ function drawCassette() {
       shellGrad.addColorStop(1, "#111217");
     }
 
-    ctx.clearRect(0, 0, W, H);
-
     // Outer cassette body
-    roundRect(ctx, 20, 20, W - 40, H - 40, 22);
+    roundRect(ctx, 20, 20, LW - 40, LH - 40, 22);
     ctx.fillStyle = shellGrad;
     ctx.fill();
     ctx.lineWidth = 2;
@@ -588,7 +580,7 @@ function drawCassette() {
     ctx.stroke();
 
     // Corner screws
-    [[48, 48], [W - 48, 48], [48, H - 48], [W - 48, H - 48]].forEach(([sx, sy]) => {
+    [[48, 48], [LW - 48, 48], [48, LH - 48], [LW - 48, LH - 48]].forEach(([sx, sy]) => {
       ctx.beginPath();
       ctx.arc(sx, sy, 8, 0, Math.PI * 2);
       ctx.fillStyle = "#2b2b34";
@@ -603,7 +595,7 @@ function drawCassette() {
     });
 
     // Top Sticker Label
-    roundRect(ctx, 64, 52, W - 128, 250, 12);
+    roundRect(ctx, 64, 52, LW - 128, 250, 12);
     ctx.fillStyle = isDsd ? "#161209" : "#14141b";
     ctx.fill();
     ctx.lineWidth = 1.5;
@@ -612,7 +604,7 @@ function drawCassette() {
 
     // Gold top header band on sticker
     ctx.fillStyle = isDsd ? "#d4af37" : isHires ? "#b89328" : "#3a3d4d";
-    ctx.fillRect(65, 53, W - 130, 38);
+    ctx.fillRect(65, 53, LW - 130, 38);
 
     ctx.fillStyle = isDsd || isHires ? "#0b0b0e" : "#f0f0f5";
     ctx.font = "bold 16px 'Segoe UI', sans-serif";
@@ -623,7 +615,7 @@ function drawCassette() {
     );
     ctx.font = "bold 14px 'Segoe UI', sans-serif";
     ctx.textAlign = "right";
-    ctx.fillText("NW-WM1", W - 86, 78);
+    ctx.fillText("NW-WM1", LW - 86, 78);
     ctx.textAlign = "left";
 
     // Track title printed on label
@@ -633,7 +625,7 @@ function drawCassette() {
     ctx.fillText(labelTitle, 86, 120);
 
     // Center transparent window
-    roundRect(ctx, 130, 140, W - 260, 136, 16);
+    roundRect(ctx, 130, 140, LW - 260, 136, 16);
     ctx.fillStyle = "#08080b";
     ctx.fill();
     ctx.strokeStyle = "rgba(212,175,55,0.35)";
@@ -642,7 +634,7 @@ function drawCassette() {
 
     // Tape reels (left shrinks, right grows as progress moves 0->1)
     const leftX = 248;
-    const rightX = W - 248;
+    const rightX = LW - 248;
     const reelY = 208;
     const leftTapeR = 36 + (1 - progress) * 24;
     const rightTapeR = 36 + progress * 24;
@@ -661,10 +653,10 @@ function drawCassette() {
 
     // Bottom trapezoid tape head opening
     ctx.beginPath();
-    ctx.moveTo(180, H - 22);
-    ctx.lineTo(212, H - 88);
-    ctx.lineTo(W - 212, H - 88);
-    ctx.lineTo(W - 180, H - 22);
+    ctx.moveTo(180, LH - 22);
+    ctx.lineTo(212, LH - 88);
+    ctx.lineTo(LW - 212, LH - 88);
+    ctx.lineTo(LW - 180, LH - 22);
     ctx.closePath();
     ctx.fillStyle = "#0d0d12";
     ctx.fill();
@@ -673,14 +665,15 @@ function drawCassette() {
     ctx.stroke();
 
     // Capstan holes
-    [255, W - 255].forEach((cx) => {
+    [255, LW - 255].forEach((cx) => {
       ctx.beginPath();
-      ctx.arc(cx, H - 52, 11, 0, Math.PI * 2);
+      ctx.arc(cx, LH - 52, 11, 0, Math.PI * 2);
       ctx.fillStyle = "#050507";
       ctx.fill();
       ctx.strokeStyle = "#444";
       ctx.stroke();
     });
+    ctx.restore();
   }
   requestAnimationFrame(drawCassette);
 }
@@ -881,8 +874,71 @@ async function bootstrap() {
   document.getElementById("btn-refresh-dev").addEventListener("click", loadDevices);
   document.getElementById("btn-apply-output").addEventListener("click", applyOutputConfig);
 
+  // Fullscreen, system tray, sidebar collapse & proportional UI scaling
+  let isFs = false;
+  const btnFullscreen = document.getElementById("btn-fullscreen");
+  const btnTray = document.getElementById("btn-tray");
+  const btnSidebar = document.getElementById("btn-toggle-sidebar");
+  const workspaceEl = document.querySelector(".workspace");
+
+  function updateResponsiveScale() {
+    const vw = window.innerWidth || 1120;
+    const vh = window.innerHeight || 740;
+    const raw = Math.min(vw / 1120, vh / 740);
+    const scale = Math.max(1.0, Math.min(1.85, raw));
+    document.documentElement.style.setProperty("--ui-scale", scale.toFixed(3));
+  }
+
+  function applyFullscreenUI(fs) {
+    isFs = Boolean(fs);
+    document.body.classList.toggle("is-fullscreen", isFs);
+    btnFullscreen.classList.toggle("active", isFs);
+    btnFullscreen.textContent = isFs ? "⛶ 退出全屏" : "⛶ 全屏";
+    updateResponsiveScale();
+  }
+
+  async function doToggleFullscreen() {
+    try {
+      const next = await invoke("toggle_fullscreen");
+      applyFullscreenUI(next);
+    } catch (e) {
+      console.error("toggle_fullscreen failed:", e);
+    }
+  }
+
+  btnFullscreen.addEventListener("click", doToggleFullscreen);
+  btnTray.addEventListener("click", async () => {
+    try {
+      await invoke("minimize_to_tray");
+    } catch (e) {
+      console.error("minimize_to_tray failed:", e);
+    }
+  });
+  btnSidebar.addEventListener("click", () => {
+    const collapsed = workspaceEl.classList.toggle("sidebar-collapsed");
+    btnSidebar.classList.toggle("active", collapsed);
+  });
+  document.getElementById("cassette-canvas").addEventListener("dblclick", doToggleFullscreen);
+
+  window.addEventListener("resize", () => {
+    updateResponsiveScale();
+    invoke("is_fullscreen").then(applyFullscreenUI).catch(() => {});
+  });
+  updateResponsiveScale();
+  invoke("is_fullscreen").then(applyFullscreenUI).catch(() => {});
+
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
+    if (e.code === "F11") {
+      e.preventDefault();
+      doToggleFullscreen();
+      return;
+    }
+    if (e.code === "Escape" && isFs) {
+      e.preventDefault();
+      invoke("set_fullscreen", { fullscreen: false }).then(applyFullscreenUI).catch(() => {});
+      return;
+    }
     if (e.target.tagName === "INPUT") return;
     if (e.code === "Space") {
       e.preventDefault();
