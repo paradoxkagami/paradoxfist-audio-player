@@ -1,0 +1,10 @@
+/target/
+**/target/
+apps/paradoxfist-desktop/src-tauri/gen/
+*.db
+*.db-wal
+*.db-shm
+skins/
+dist/
+*.exe
+*.msi
