@@ -2,14 +2,14 @@
 //! reverse-engineered from libSoundServiceFw.so (EffectInit/Update/ExecuteRealVinyl,
 //! CalcCoef, Stylus Scratch ROM table @ 0x2a4994) and vinylcoeff.csv (presets 1..4).
 //!
-//! All four active sound-shaping modules in stereo f32 (zero heap allocation in hot path):
-//!   1. Turntable acoustic feedback (`vinyl_vib`): -31.5 dB -> 7-stage cascaded RBJ IIR -> 12 ms delay
+//! All four active sound-shaping modules (zero heap allocation in hot path):
+//!   1. Turntable acoustic feedback (`vinyl_vib`): -31.5 dB -> 7-stage cascaded RBJ IIR (f64 TDF-II) -> 12 ms delay
 //!   2. Tonearm resonance (`arm_resonance`): 10.5 Hz (-54 dB) & 12.5 Hz (-60 dB) anti-phase sines
-//!   3. Stylus scratch (`stylus_scratch`): 0.70 Hz periodic ROM wf9 impulse (L/R 90-deg + inverted half-rev)
-//!   4. Surface noise (`surface_noise`): dual-LFSR (x^31+x^3+1, x^29+x^2+1) ternary noise -> 3-stage IIR
+//!   3. Stylus scratch (`stylus_scratch`): 0.70 Hz periodic ROM wf9 impulse (2x interpolated at 352.8/384 kHz)
+//!   4. Surface noise (`surface_noise`): dual-LFSR (x^31+x^3+1, x^29+x^2+1) ternary noise -> 3-stage f64 IIR
 
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -45,6 +45,7 @@ const ARM_B_FREQ: f32 = 12.5;
 const STYLUS_FREQ: f32 = 0.70;
 
 // Exact Sony NW-WM1A Stylus Scratch waveform 9 ROM tables (libSoundServiceFw.so @ 0x2a4994)
+#[allow(clippy::excessive_precision)]
 const WF9_44K_48K: &[f32] = &[
     0.0, 2.4438001e-05, -5.5431999e-05, 9.4533003e-05, -0.000144362, 0.000208378,
     -0.00029194399, 0.00040388099, -0.00055921101, 0.00078642397, -0.0011465549, 0.001791239,
@@ -55,6 +56,7 @@ const WF9_44K_48K: &[f32] = &[
     -0.000117779, -3.7909002e-05, 3.6359001e-05, 1.19e-07,
 ];
 
+#[allow(clippy::excessive_precision)]
 const WF9_88K_96K: &[f32] = &[
     0.0, 0.026307587, 0.046818741, 0.031702403, 0.013027431, -0.0025962589,
     -0.010605575, -0.010228039, -0.004308105, 0.002540112, 0.0063835392, 0.0057402859,
@@ -67,6 +69,7 @@ const WF9_88K_96K: &[f32] = &[
     0.000287175, 0.00024580999, 7.7962999e-05,
 ];
 
+#[allow(clippy::excessive_precision)]
 const WF9_176K_192K: &[f32] = &[
     0.0, 0.026313545, 0.051139124, 0.046826843, 0.040125135, 0.031701569,
     0.022374634, 0.013018133, 0.0044605741, -0.0026078229, -0.0077075972, -0.010612251,
@@ -90,21 +93,21 @@ const WF9_176K_192K: &[f32] = &[
     1.049e-05, 7.15e-07,
 ];
 
+/// Double-precision Transposed Direct Form II stereo biquad.
+/// Preserves numerical stability for low-frequency poles (20-120 Hz) even at 352.8/384 kHz.
 #[derive(Debug, Clone, Default)]
 struct StereoBiquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    x1_l: f32,
-    x2_l: f32,
-    y1_l: f32,
-    y2_l: f32,
-    x1_r: f32,
-    x2_r: f32,
-    y1_r: f32,
-    y2_r: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    // Stored as positive feedback signs (y = b0*x + ... + a1*y1 + a2*y2),
+    // matching TDF-II recurrence z1 = b1*x + a1*y + z2; z2 = b2*x + a2*y.
+    a1: f64,
+    a2: f64,
+    z1_l: f64,
+    z2_l: f64,
+    z1_r: f64,
+    z2_r: f64,
 }
 
 impl StereoBiquad {
@@ -115,14 +118,10 @@ impl StereoBiquad {
     }
 
     fn reset(&mut self) {
-        self.x1_l = 0.0;
-        self.x2_l = 0.0;
-        self.y1_l = 0.0;
-        self.y2_l = 0.0;
-        self.x1_r = 0.0;
-        self.x2_r = 0.0;
-        self.y1_r = 0.0;
-        self.y2_r = 0.0;
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
     }
 
     fn set_bypass(&mut self) {
@@ -140,11 +139,11 @@ impl StereoBiquad {
         }
         let k = (PI * fc / fs as f64).tan();
         let p = (1.0 - k) / (1.0 + k);
-        let b = ((1.0 - p) * 0.5) as f32;
+        let b = (1.0 - p) * 0.5;
         self.b0 = b;
         self.b1 = b;
         self.b2 = 0.0;
-        self.a1 = p as f32;
+        self.a1 = p;
         self.a2 = 0.0;
     }
 
@@ -159,11 +158,11 @@ impl StereoBiquad {
         let beta = (1.0 - alpha) / (1.0 + alpha);
         let c_b1 = (1.0 + beta) * (1.0 - cos_w0) * 0.5;
         let c_b0 = c_b1 * 0.5;
-        self.b0 = c_b0 as f32;
-        self.b1 = c_b1 as f32;
-        self.b2 = c_b0 as f32;
-        self.a1 = ((1.0 + beta) * cos_w0) as f32;
-        self.a2 = (-beta) as f32;
+        self.b0 = c_b0;
+        self.b1 = c_b1;
+        self.b2 = c_b0;
+        self.a1 = (1.0 + beta) * cos_w0;
+        self.a2 = -beta;
     }
 
     fn set_peaking(&mut self, fs: u32, fc: f64, gain_db: f64, q: f64) {
@@ -176,38 +175,26 @@ impl StereoBiquad {
         let alpha = w0.sin() / (2.0 * q);
         let a = 10.0_f64.powf(gain_db / 40.0);
         let a0 = 1.0 + alpha / a;
-        self.b0 = ((1.0 + alpha * a) / a0) as f32;
-        self.b1 = ((-2.0 * cos_w0) / a0) as f32;
-        self.b2 = ((1.0 - alpha * a) / a0) as f32;
-        self.a1 = ((2.0 * cos_w0) / a0) as f32;
-        self.a2 = ((alpha / a - 1.0) / a0) as f32;
+        self.b0 = (1.0 + alpha * a) / a0;
+        self.b1 = (-2.0 * cos_w0) / a0;
+        self.b2 = (1.0 - alpha * a) / a0;
+        self.a1 = (2.0 * cos_w0) / a0;
+        self.a2 = (alpha / a - 1.0) / a0;
     }
 
     #[inline]
-    fn step_l(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x
-            + self.b1 * self.x1_l
-            + self.b2 * self.x2_l
-            + self.a1 * self.y1_l
-            + self.a2 * self.y2_l;
-        self.x2_l = self.x1_l;
-        self.x1_l = x;
-        self.y2_l = self.y1_l;
-        self.y1_l = y;
+    fn step_l(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1_l;
+        self.z1_l = self.b1 * x + self.a1 * y + self.z2_l;
+        self.z2_l = self.b2 * x + self.a2 * y;
         y
     }
 
     #[inline]
-    fn step_r(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x
-            + self.b1 * self.x1_r
-            + self.b2 * self.x2_r
-            + self.a1 * self.y1_r
-            + self.a2 * self.y2_r;
-        self.x2_r = self.x1_r;
-        self.x1_r = x;
-        self.y2_r = self.y1_r;
-        self.y1_r = y;
+    fn step_r(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1_r;
+        self.z1_r = self.b1 * x + self.a1 * y + self.z2_r;
+        self.z2_r = self.b2 * x + self.a2 * y;
         y
     }
 }
@@ -269,11 +256,11 @@ pub struct RealVinylDsp {
     mode: VinylMode,
     sample_rate: u32,
 
-    vib_gain: f32,
+    vib_gain: f64,
     arm_a_gain: f32,
     arm_b_gain: f32,
-    stylus_gain: f32,
-    mls_gain: f32,
+    stylus_gain: f64,
+    mls_gain: f64,
 
     // Module 1: Vinyl Vibration
     vib_stages: [StereoBiquad; 7],
@@ -285,8 +272,8 @@ pub struct RealVinylDsp {
     arm_osc_a: RecursiveSineOsc,
     arm_osc_b: RecursiveSineOsc,
 
-    // Module 3: Stylus Scratch
-    stylus_wf: &'static [f32],
+    // Module 3: Stylus Scratch (Vec supports 2x interpolated 352.8/384 kHz table)
+    stylus_wf: Vec<f32>,
     stylus_period: usize,
     sty_cnt_pos_l: usize,
     sty_cnt_neg_l: usize,
@@ -308,18 +295,18 @@ impl RealVinylDsp {
             enabled: false,
             mode: VinylMode::Standard,
             sample_rate: 44100,
-            vib_gain: db_to_lin(-31.5),
+            vib_gain: db_to_lin(-31.5) as f64,
             arm_a_gain: db_to_lin(-54.0),
             arm_b_gain: db_to_lin(-60.0),
-            stylus_gain: db_to_lin(-48.0),
-            mls_gain: db_to_lin(-48.5),
+            stylus_gain: db_to_lin(-48.0) as f64,
+            mls_gain: db_to_lin(-48.5) as f64,
             vib_stages: std::array::from_fn(|_| StereoBiquad::new()),
             vib_delay_l: vec![0.0; 1],
             vib_delay_r: vec![0.0; 1],
             vib_delay_idx: 0,
             arm_osc_a: RecursiveSineOsc::new(),
             arm_osc_b: RecursiveSineOsc::new(),
-            stylus_wf: WF9_44K_48K,
+            stylus_wf: WF9_44K_48K.to_vec(),
             stylus_period: 63000,
             sty_cnt_pos_l: 0,
             sty_cnt_neg_l: 0,
@@ -367,7 +354,7 @@ impl RealVinylDsp {
         self.vib_stages[3].set_peaking(fs, 342.0, -10.0, 5.0);
         self.vib_stages[4].set_peaking(fs, 400.0, 5.0, 9.0);
         self.vib_stages[5].set_peaking(fs, 632.0, 9.0, 9.0);
-        self.vib_stages[6].set_lpf2(fs, 200.0, 0.7071);
+        self.vib_stages[6].set_lpf2(fs, 200.0, FRAC_1_SQRT_2);
 
         let delay_samples = ((((fs as u64) * 12000 + 500_000) / 1_000_000) as usize) & !1;
         let len = delay_samples.max(1);
@@ -379,15 +366,26 @@ impl RealVinylDsp {
         self.arm_osc_b.configure(fs, ARM_B_FREQ);
 
         // Module 3: Stylus Scratch ROM table + 20 kHz LPF
-        self.stylus_wf = if fs >= 176400 {
-            WF9_176K_192K
-        } else if fs >= 88200 {
-            WF9_88K_96K
+        // At 352.8/384 kHz, 2x linear-interpolate WF9_176K_192K so impulse duration/pitch stays exact.
+        self.stylus_wf = if fs >= 352_800 {
+            let mut up = Vec::with_capacity(WF9_176K_192K.len() * 2);
+            for w in WF9_176K_192K.windows(2) {
+                up.push(w[0]);
+                up.push(0.5 * (w[0] + w[1]));
+            }
+            if let Some(&last) = WF9_176K_192K.last() {
+                up.push(last);
+            }
+            up
+        } else if fs >= 176_400 {
+            WF9_176K_192K.to_vec()
+        } else if fs >= 88_200 {
+            WF9_88K_96K.to_vec()
         } else {
-            WF9_44K_48K
+            WF9_44K_48K.to_vec()
         };
         self.stylus_period = ((fs as f32 / STYLUS_FREQ) as usize).max(1);
-        self.stylus_lpf.set_lpf2(fs, 20000.0, 0.7071);
+        self.stylus_lpf.set_lpf2(fs, 20000.0, FRAC_1_SQRT_2);
 
         // Module 4: Surface Noise Branch A 3-stage IIR
         self.noise_stages[0].set_lpf1(fs, 20.0);
@@ -424,7 +422,8 @@ impl RealVinylDsp {
         }
     }
 
-    /// Process interleaved stereo f32 PCM in place.
+    /// Process interleaved stereo f32 PCM in place without premature intermediate hard clipping.
+    /// Final output limiting/clamping is performed once at the end of `DspChain`.
     pub fn process_f32(&mut self, pcm: &mut [f32]) {
         if !self.enabled || pcm.len() < 2 {
             return;
@@ -441,8 +440,8 @@ impl RealVinylDsp {
             let mut out_r = frame[1];
 
             if use_vib {
-                let mut v_l = out_l * self.vib_gain;
-                let mut v_r = out_r * self.vib_gain;
+                let mut v_l = out_l as f64 * self.vib_gain;
+                let mut v_r = out_r as f64 * self.vib_gain;
                 for stage in &mut self.vib_stages {
                     v_l = stage.step_l(v_l);
                     v_r = stage.step_r(v_r);
@@ -450,8 +449,8 @@ impl RealVinylDsp {
                 let idx = self.vib_delay_idx;
                 let d_l = self.vib_delay_l[idx];
                 let d_r = self.vib_delay_r[idx];
-                self.vib_delay_l[idx] = v_l;
-                self.vib_delay_r[idx] = v_r;
+                self.vib_delay_l[idx] = v_l as f32;
+                self.vib_delay_r[idx] = v_r as f32;
                 self.vib_delay_idx = if idx + 1 >= delay_len { 0 } else { idx + 1 };
                 out_l += d_l;
                 out_r += d_r;
@@ -465,21 +464,21 @@ impl RealVinylDsp {
             }
 
             if use_stylus {
-                let mut s_l = 0.0_f32;
-                let mut s_r = 0.0_f32;
+                let mut s_l = 0.0_f64;
+                let mut s_r = 0.0_f64;
                 self.sty_cnt_pos_l += 1;
                 if self.sty_cnt_pos_l >= self.stylus_period {
                     self.sty_cnt_pos_l = 0;
                 }
                 if self.sty_cnt_pos_l < wf_len {
-                    s_l += self.stylus_wf[self.sty_cnt_pos_l];
+                    s_l += self.stylus_wf[self.sty_cnt_pos_l] as f64;
                 }
                 self.sty_cnt_neg_l += 1;
                 if self.sty_cnt_neg_l >= self.stylus_period {
                     self.sty_cnt_neg_l = 0;
                 }
                 if self.sty_cnt_neg_l < wf_len {
-                    s_l -= self.stylus_wf[self.sty_cnt_neg_l];
+                    s_l -= self.stylus_wf[self.sty_cnt_neg_l] as f64;
                 }
 
                 self.sty_cnt_pos_r += 1;
@@ -487,20 +486,20 @@ impl RealVinylDsp {
                     self.sty_cnt_pos_r = 0;
                 }
                 if self.sty_cnt_pos_r < wf_len {
-                    s_r += self.stylus_wf[self.sty_cnt_pos_r];
+                    s_r += self.stylus_wf[self.sty_cnt_pos_r] as f64;
                 }
                 self.sty_cnt_neg_r += 1;
                 if self.sty_cnt_neg_r >= self.stylus_period {
                     self.sty_cnt_neg_r = 0;
                 }
                 if self.sty_cnt_neg_r < wf_len {
-                    s_r -= self.stylus_wf[self.sty_cnt_neg_r];
+                    s_r -= self.stylus_wf[self.sty_cnt_neg_r] as f64;
                 }
 
                 s_l = self.stylus_lpf.step_l(s_l) * self.stylus_gain;
                 s_r = self.stylus_lpf.step_r(s_r) * self.stylus_gain;
-                out_l += s_l;
-                out_r += s_r;
+                out_l += s_l as f32;
+                out_r += s_r as f32;
             }
 
             if use_noise {
@@ -534,12 +533,12 @@ impl RealVinylDsp {
                     n_l = stage.step_l(n_l);
                     n_r = stage.step_r(n_r);
                 }
-                out_l += n_l;
-                out_r += n_r;
+                out_l += n_l as f32;
+                out_r += n_r as f32;
             }
 
-            frame[0] = out_l.clamp(-1.0, 1.0);
-            frame[1] = out_r.clamp(-1.0, 1.0);
+            frame[0] = out_l;
+            frame[1] = out_r;
         }
     }
 }
@@ -569,7 +568,6 @@ mod tests {
                 let mut dsp = RealVinylDsp::new(fs);
                 dsp.set_enabled(true);
                 dsp.set_mode(mode);
-                // 6000 frames > 12 ms turntable feedback delay even at 384 kHz (4608 frames)
                 let frames = 6000usize;
                 let mut buf = vec![0.0_f32; frames * 2];
                 for i in 0..frames {
@@ -579,7 +577,7 @@ mod tests {
                 }
                 let orig = buf.clone();
                 dsp.process_f32(&mut buf);
-                assert!(buf.iter().all(|v| v.is_finite() && *v >= -1.0 && *v <= 1.0));
+                assert!(buf.iter().all(|v| v.is_finite() && v.abs() < 2.0));
                 let diff: f32 = buf
                     .iter()
                     .zip(orig.iter())

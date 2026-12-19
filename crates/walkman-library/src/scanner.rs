@@ -29,6 +29,7 @@ pub fn scan_directory(db: &LibraryDb, dir: &Path) -> Result<usize, LibraryError>
         db.add_folder(s)?;
     }
     let mut added_or_updated = 0usize;
+    let mut pending: Vec<TrackRecord> = Vec::new();
     for entry in WalkDir::new(dir)
         .follow_links(true)
         .into_iter()
@@ -60,9 +61,19 @@ pub fn scan_directory(db: &LibraryDb, dir: &Path) -> Result<usize, LibraryError>
             }
         }
         if let Some(track) = parse_track_metadata(path, mtime, file_size) {
-            db.upsert_track(&track)?;
+            pending.push(track);
+        }
+    }
+    if !pending.is_empty() {
+        db.begin_transaction()?;
+        for track in &pending {
+            if let Err(e) = db.upsert_track(track) {
+                db.rollback_transaction();
+                return Err(e);
+            }
             added_or_updated += 1;
         }
+        db.commit_transaction()?;
     }
     Ok(added_or_updated)
 }
@@ -187,6 +198,9 @@ fn parse_dsd_metadata(
             return None;
         }
         let dsd_sz = u64::from_le_bytes(dsd[4..12].try_into().ok()?);
+        if dsd_sz < 28 || dsd_sz.checked_add(52).is_none_or(|e| e > file_len) {
+            return None;
+        }
         id3_offset = u64::from_le_bytes(dsd[20..28].try_into().ok()?);
         file.seek(SeekFrom::Start(dsd_sz)).ok()?;
         let mut fmt = [0u8; 52];
@@ -198,7 +212,7 @@ fn parse_dsd_metadata(
         sample_rate = u32::from_le_bytes(fmt[28..32].try_into().ok()?);
         let sample_count = u64::from_le_bytes(fmt[36..44].try_into().ok()?);
         if sample_rate > 0 {
-            duration_ms = (sample_count * 1000) / sample_rate as u64;
+            duration_ms = ((sample_count as u128 * 1000) / sample_rate as u128) as u64;
         }
     } else {
         if file_len < 16 {
@@ -209,17 +223,23 @@ fn parse_dsd_metadata(
         if &hdr[0..4] != b"FRM8" || &hdr[12..16] != b"DSD " {
             return None;
         }
-        let form_end = file_len.min(12 + u64::from_be_bytes(hdr[4..12].try_into().ok()?));
+        let form_end = 12u64
+            .checked_add(u64::from_be_bytes(hdr[4..12].try_into().ok()?))
+            .map(|v| v.min(file_len))
+            .unwrap_or(file_len);
         let mut pos = 16u64;
         let mut data_bytes = 0u64;
         let mut ch_hdr = [0u8; 12];
-        while pos + 12 <= form_end {
+        while pos.checked_add(12).is_some_and(|he| he <= form_end) {
             file.seek(SeekFrom::Start(pos)).ok()?;
             file.read_exact(&mut ch_hdr).ok()?;
             let id = &ch_hdr[0..4];
             let sz = u64::from_be_bytes(ch_hdr[4..12].try_into().ok()?);
             let body = pos + 12;
-            if body + sz > file_len {
+            let Some(chunk_end) = body.checked_add(sz) else {
+                break;
+            };
+            if chunk_end > file_len {
                 break;
             }
             if id == b"PROP" && sz >= 4 {
@@ -227,14 +247,17 @@ fn parse_dsd_metadata(
                 file.read_exact(&mut pt).ok()?;
                 if &pt == b"SND " {
                     let mut sp = body + 4;
-                    let pend = body + sz;
-                    while sp + 12 <= pend {
+                    let pend = chunk_end;
+                    while sp.checked_add(12).is_some_and(|she| she <= pend) {
                         file.seek(SeekFrom::Start(sp)).ok()?;
                         file.read_exact(&mut ch_hdr).ok()?;
                         let sid = &ch_hdr[0..4];
                         let ssz = u64::from_be_bytes(ch_hdr[4..12].try_into().ok()?);
                         let sbody = sp + 12;
-                        if sbody + ssz > pend {
+                        let Some(send) = sbody.checked_add(ssz) else {
+                            break;
+                        };
+                        if send > pend {
                             break;
                         }
                         if sid == b"FS  " && ssz >= 4 {
@@ -246,7 +269,13 @@ fn parse_dsd_metadata(
                             file.read_exact(&mut ch).ok()?;
                             channels = u16::from_be_bytes(ch);
                         }
-                        sp = sbody + ssz + (ssz & 1);
+                        let Some(next_sp) = send.checked_add(ssz & 1) else {
+                            break;
+                        };
+                        if next_sp <= sp {
+                            break;
+                        }
+                        sp = next_sp;
                     }
                 }
             } else if id == b"DSD " {
@@ -254,11 +283,17 @@ fn parse_dsd_metadata(
             } else if id == b"ID3 " && sz >= 10 {
                 id3_offset = body;
             }
-            pos = body + sz + (sz & 1);
+            let Some(next_pos) = chunk_end.checked_add(sz & 1) else {
+                break;
+            };
+            if next_pos <= pos {
+                break;
+            }
+            pos = next_pos;
         }
         if sample_rate > 0 && channels > 0 {
-            let sample_count = (data_bytes * 8) / channels as u64;
-            duration_ms = (sample_count * 1000) / sample_rate as u64;
+            let sample_count = data_bytes.saturating_mul(8) / channels as u64;
+            duration_ms = ((sample_count as u128 * 1000) / sample_rate as u128) as u64;
         }
     }
 
@@ -341,18 +376,48 @@ fn read_id3v2_text(file: &mut File, offset: u64, max_len: u64) -> Option<SimpleI
     if ver != 3 && ver != 4 {
         return None;
     }
+    let flags = hdr[5];
+    let unsync = (flags & 0x80) != 0;
+    let has_ext = (flags & 0x40) != 0;
     let tag_size = (((hdr[6] & 0x7f) as u64) << 21)
         | (((hdr[7] & 0x7f) as u64) << 14)
         | (((hdr[8] & 0x7f) as u64) << 7)
         | ((hdr[9] & 0x7f) as u64);
-    let end = offset + 10 + tag_size.min(max_len - 10);
-    let mut p = offset + 10;
+    let body_len = tag_size.min(max_len - 10).min(2 * 1024 * 1024) as usize;
+    let mut raw_body = vec![0u8; body_len];
+    file.read_exact(&mut raw_body).ok()?;
+    // Undo tag-level unsynchronisation (0xFF 0x00 -> 0xFF) if flagged
+    let body = if unsync {
+        let mut clean = Vec::with_capacity(raw_body.len());
+        let mut i = 0;
+        while i < raw_body.len() {
+            clean.push(raw_body[i]);
+            if raw_body[i] == 0xFF && i + 1 < raw_body.len() && raw_body[i + 1] == 0x00 {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        clean
+    } else {
+        raw_body
+    };
+    let mut p = 0usize;
+    if has_ext && body.len() >= 4 {
+        let ext_sz = if ver == 4 {
+            (((body[0] & 0x7f) as usize) << 21)
+                | (((body[1] & 0x7f) as usize) << 14)
+                | (((body[2] & 0x7f) as usize) << 7)
+                | ((body[3] & 0x7f) as usize)
+        } else {
+            (u32::from_be_bytes(body[0..4].try_into().ok()?) as usize).saturating_add(4)
+        };
+        p = ext_sz.min(body.len());
+    }
     let mut out = SimpleId3::default();
-    let mut fhdr = [0u8; 10];
 
-    while p + 10 <= end {
-        file.seek(SeekFrom::Start(p)).ok()?;
-        file.read_exact(&mut fhdr).ok()?;
+    while p.checked_add(10).is_some_and(|he| he <= body.len()) {
+        let fhdr = &body[p..p + 10];
         if fhdr[0] == 0 {
             break;
         }
@@ -365,16 +430,18 @@ fn read_id3v2_text(file: &mut File, offset: u64, max_len: u64) -> Option<SimpleI
         } else {
             u32::from_be_bytes(fhdr[4..8].try_into().ok()?) as usize
         };
-        if fsize == 0 || p + 10 + fsize as u64 > end {
+        let Some(fend) = p.checked_add(10).and_then(|s| s.checked_add(fsize)) else {
+            break;
+        };
+        if fsize == 0 || fend > body.len() {
             break;
         }
         if matches!(
             fid,
             b"TIT2" | b"TPE1" | b"TALB" | b"TRCK" | b"TYER" | b"TDRC"
         ) {
-            let mut payload = vec![0u8; fsize.min(4096)];
-            file.read_exact(&mut payload).ok()?;
-            let s = decode_id3_string(&payload);
+            let payload = &body[p + 10..fend.min(p + 10 + 4096)];
+            let s = decode_id3_string(payload);
             if !s.is_empty() {
                 match fid {
                     b"TIT2" => out.title = Some(s),
@@ -394,7 +461,7 @@ fn read_id3v2_text(file: &mut File, offset: u64, max_len: u64) -> Option<SimpleI
                 }
             }
         }
-        p += 10 + fsize as u64;
+        p = fend;
     }
     Some(out)
 }
@@ -437,17 +504,20 @@ fn decode_id3_string(payload: &[u8]) -> String {
     s.trim_matches('\0').trim().to_string()
 }
 
-/// Extracts embedded cover art as a `data:image/...;base64,...` URI for UI display.
+/// Extracts embedded cover art (capped at 4 MB) as a `data:image/...;base64,...` URI for UI display.
 pub fn extract_cover_data_uri(path: &Path) -> Option<String> {
+    const MAX_COVER_BYTES: usize = 4 * 1024 * 1024;
     if let Ok(tagged) = Probe::open(path).and_then(|p| p.read()) {
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
             if let Some(pic) = tag.pictures().first() {
-                let mime = pic
-                    .mime_type()
-                    .map(|m| m.as_str())
-                    .unwrap_or("image/jpeg");
-                let b64 = base64::engine::general_purpose::STANDARD.encode(pic.data());
-                return Some(format!("data:{};base64,{}", mime, b64));
+                if pic.data().len() <= MAX_COVER_BYTES {
+                    let mime = pic
+                        .mime_type()
+                        .map(|m| m.as_str())
+                        .unwrap_or("image/jpeg");
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(pic.data());
+                    return Some(format!("data:{};base64,{}", mime, b64));
+                }
             }
         }
     }

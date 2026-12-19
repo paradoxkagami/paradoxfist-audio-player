@@ -1,7 +1,8 @@
-//! Windows WASAPI output supporting Shared Mode (with high-precision linear/sinc resampling)
-//! and Event-Driven Exclusive Mode (bit-perfect 16/24/32-bit PCM up to 384 kHz + DoP DSD).
+//! Windows WASAPI output supporting Shared Mode and Event-Driven Exclusive Mode
+//! (bit-perfect 16/24/32-bit PCM up to 384 kHz + DoP DSD).
 
 use crate::{ActiveStreamInfo, AudioDeviceInfo, OutputBackend, OutputError, SampleFormat};
+use walkman_dsp::dither::TpdfDither;
 use wasapi::{DeviceCollection, Direction, SampleType, StreamMode, WaveFormat};
 
 pub fn list_wasapi_devices() -> Result<Vec<AudioDeviceInfo>, OutputError> {
@@ -70,6 +71,7 @@ pub struct WasapiStream {
     output_rate: u32,
     info: ActiveStreamInfo,
     byte_scratch: Vec<u8>,
+    dither: TpdfDither,
 }
 
 impl WasapiStream {
@@ -144,6 +146,7 @@ impl WasapiStream {
                 bit_perfect: false,
             },
             byte_scratch: Vec::with_capacity(buffer_frames as usize * 8),
+            dither: TpdfDither::new(),
         })
     }
 
@@ -153,8 +156,6 @@ impl WasapiStream {
         rate: u32,
         dop_mode: bool,
     ) -> Result<Self, OutputError> {
-        // Candidate bit-perfect hardware formats in descending precision order.
-        // For DoP, only 24/32-bit integer formats carry the 0x05/0xFA marker cleanly.
         let candidates: &[(usize, usize, SampleType, SampleFormat, &str)] = if dop_mode {
             &[
                 (32, 24, SampleType::Int, SampleFormat::Dop32, "24-in-32 DoP"),
@@ -183,10 +184,19 @@ impl WasapiStream {
             let wave_fmt = WaveFormat::new(store_bits, valid_bits, stype, rate as usize, 2, None);
             match audio_client.is_supported_exclusive_with_quirks(&wave_fmt) {
                 Ok(actual_fmt) => {
+                    // Verify hardware accepted exact requested sample rate and stereo channel count
+                    if actual_fmt.get_samplespersec() != rate || actual_fmt.get_nchannels() != 2 {
+                        last_err = format!(
+                            "{} returned mismatched rate={} ch={}",
+                            label,
+                            actual_fmt.get_samplespersec(),
+                            actual_fmt.get_nchannels()
+                        );
+                        continue;
+                    }
                     let (def_time, min_time) = audio_client
                         .get_device_period()
                         .unwrap_or((100_000, 100_000));
-                    // 20 ms period for rock-solid Hi-Res / DSD352.8k streaming
                     let period = def_time.max(min_time).max(200_000);
                     let init_res = audio_client.initialize_client(
                         &actual_fmt,
@@ -194,12 +204,13 @@ impl WasapiStream {
                         &StreamMode::EventsExclusive { period_hns: period },
                     );
                     let init_res = if init_res.is_err() {
-                        // Retry with driver's exact default period (required by some XMOS USB DACs)
                         if let Ok(mut retry_client) = device.get_iaudioclient() {
                             let r = retry_client.initialize_client(
                                 &actual_fmt,
                                 &Direction::Render,
-                                &StreamMode::EventsExclusive { period_hns: def_time },
+                                &StreamMode::EventsExclusive {
+                                    period_hns: def_time,
+                                },
                             );
                             if r.is_ok() {
                                 audio_client = retry_client;
@@ -236,12 +247,16 @@ impl WasapiStream {
                                     device_name: device_name.to_string(),
                                     sample_rate: rate,
                                     bits: valid_bits as u16,
-                                    format_label: format!("WASAPI Exclusive {} Hz / {}", rate, label),
+                                    format_label: format!(
+                                        "WASAPI Exclusive {} Hz / {}",
+                                        rate, label
+                                    ),
                                     bit_perfect: true,
                                 },
                                 byte_scratch: Vec::with_capacity(
                                     buffer_frames as usize * bytes_per_frame,
                                 ),
+                                dither: TpdfDither::new(),
                             });
                         }
                         Err(e) => {
@@ -277,7 +292,6 @@ impl WasapiStream {
     }
 
     pub fn start(&self) -> Result<(), OutputError> {
-        // Pre-fill initial buffer with silence so Exclusive event callback fires immediately
         let bpf = self.bytes_per_frame();
         let silence = vec![0u8; self.buffer_frames as usize * bpf];
         let _ = self
@@ -309,11 +323,15 @@ impl WasapiStream {
         }
     }
 
-    /// Waits for next WASAPI buffer event and returns the number of frames available to write.
+    /// Waits for next WASAPI buffer event.
+    /// Returns `Ok(0)` on timeout so callers never blindly write into an unready Exclusive buffer.
     pub fn wait_available_frames(&self, timeout_ms: u32) -> Result<usize, OutputError> {
-        let _ = self.event_handle.wait_for_event(timeout_ms);
+        match self.event_handle.wait_for_event(timeout_ms) {
+            Ok(()) => {}
+            Err(wasapi::WasapiError::EventTimeout) => return Ok(0),
+            Err(e) => return Err(OutputError::Wasapi(format!("event wait failed: {}", e))),
+        }
         if self.info.backend == OutputBackend::WasapiExclusive {
-            // In event-driven Exclusive mode, each wakeup requests a full buffer_frames period
             Ok(self.buffer_frames as usize)
         } else {
             let padding = self
@@ -325,6 +343,7 @@ impl WasapiStream {
     }
 
     /// Writes interleaved stereo f32 samples (length = frames * 2) to WASAPI.
+    /// Uses TPDF dither for 16-bit quantization.
     pub fn write_f32(&mut self, stereo_f32: &[f32]) -> Result<(), OutputError> {
         let frames = stereo_f32.len() / 2;
         if frames == 0 {
@@ -353,24 +372,11 @@ impl WasapiStream {
                 }
             }
             SampleFormat::I24Packed => {
-                self.byte_scratch.reserve(stereo_f32.len() * 3);
-                for &s in stereo_f32 {
-                    let q = (s.clamp(-1.0, 1.0) * 8_388_607.0)
-                        .round()
-                        .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                    self.byte_scratch.push((q & 0xFF) as u8);
-                    self.byte_scratch.push(((q >> 8) & 0xFF) as u8);
-                    self.byte_scratch.push(((q >> 16) & 0xFF) as u8);
-                }
+                self.dither
+                    .f32_to_i24_packed_le(stereo_f32, &mut self.byte_scratch);
             }
             SampleFormat::I16 => {
-                self.byte_scratch.reserve(stereo_f32.len() * 2);
-                for &s in stereo_f32 {
-                    let q = (s.clamp(-1.0, 1.0) * 32767.0)
-                        .round()
-                        .clamp(-32768.0, 32767.0) as i16;
-                    self.byte_scratch.extend_from_slice(&q.to_le_bytes());
-                }
+                self.dither.f32_to_i16_le(stereo_f32, &mut self.byte_scratch);
             }
             SampleFormat::Dop32 | SampleFormat::Dop24 | SampleFormat::NativeDsd => {
                 return Err(OutputError::UnsupportedFormat(
@@ -384,7 +390,6 @@ impl WasapiStream {
     }
 
     /// Writes pre-packed 32-bit LE DoP frames (`[0x00, b1, b0, marker]`, 8 bytes/stereo frame).
-    /// Automatically strips padding byte 0 if hardware negotiated 24-bit packed DoP.
     pub fn write_dop_32le(&mut self, dop32_bytes: &[u8]) -> Result<(), OutputError> {
         let frames = dop32_bytes.len() / 8;
         if frames == 0 {
@@ -399,7 +404,6 @@ impl WasapiStream {
                 self.byte_scratch.clear();
                 self.byte_scratch.reserve(frames * 6);
                 for sample4 in dop32_bytes[..frames * 8].chunks_exact(4) {
-                    // Drop LSB padding byte [0], keep [b1, b0, marker]
                     self.byte_scratch.extend_from_slice(&sample4[1..4]);
                 }
                 self.render_client

@@ -36,12 +36,18 @@ impl TpdfDither {
         a - b
     }
 
+    /// Quantizes a single normalized `f32` sample to 16-bit signed PCM with TPDF dither.
+    #[inline]
+    pub fn quantize_i16(&mut self, s: f32) -> i16 {
+        let scaled = s.clamp(-1.0, 1.0) * 32767.0 + self.next_tpdf();
+        scaled.round().clamp(-32768.0, 32767.0) as i16
+    }
+
     pub fn f32_to_i16_le(&mut self, src: &[f32], dst: &mut Vec<u8>) {
         dst.clear();
         dst.reserve(src.len() * 2);
         for &s in src {
-            let scaled = s.clamp(-1.0, 1.0) * 32767.0 + self.next_tpdf();
-            let q = scaled.round().clamp(-32768.0, 32767.0) as i16;
+            let q = self.quantize_i16(s);
             dst.extend_from_slice(&q.to_le_bytes());
         }
     }

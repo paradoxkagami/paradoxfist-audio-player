@@ -70,6 +70,7 @@ impl DspChain {
     }
 
     /// Processes stereo interleaved f32 samples in place and returns `(peak_l, peak_r)` in [0.0, 1.0].
+    /// Intermediate DSP stages run unclipped in floating point; final clamping happens once after volume.
     pub fn process_f32(&mut self, pcm: &mut [f32]) -> (f32, f32) {
         if !self.settings.direct_source {
             self.vinyl.process_f32(pcm);
@@ -79,6 +80,9 @@ impl DspChain {
                 for s in pcm.iter_mut() {
                     *s *= vol;
                 }
+            }
+            for s in pcm.iter_mut() {
+                *s = s.clamp(-1.0, 1.0);
             }
         }
         let mut peak_l = 0.0_f32;

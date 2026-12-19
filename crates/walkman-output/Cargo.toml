@@ -9,6 +9,7 @@ thiserror = "2"
 ringbuf = "0.4"
 rubato = "0.16"
 log = "0.4"
+walkman-dsp = { path = "../walkman-dsp" }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"

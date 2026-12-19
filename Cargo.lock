@@ -4152,6 +4152,7 @@ dependencies = [
  "rubato",
  "serde",
  "thiserror 2.0.21",
+ "walkman-dsp",
  "wasapi",
  "windows 0.58.0",
 ]

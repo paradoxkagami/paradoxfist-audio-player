@@ -34,6 +34,8 @@ let dspState = {
 
 let latestSnapshot = null;
 let cassetteAngle = 0;
+let lastCoverRev = 0;
+let currentCoverUri = null;
 
 // External NW-WM1 + Sony Walkman Cassette skin cache (loaded from skins/wm1/)
 let skinInfo = { available: false, icons: {}, cassette_shells: [], reel_frame_count: 0 };
@@ -112,6 +114,17 @@ async function ensureReelFramesLoaded(reelType) {
   return loaded;
 }
 
+function setButtonSkinIcon(btnId, src, alt) {
+  const btn = document.getElementById(btnId);
+  if (!btn || !src) return;
+  btn.textContent = "";
+  const img = document.createElement("img");
+  img.className = "skin-btn-icon";
+  img.src = src;
+  img.alt = alt;
+  btn.appendChild(img);
+}
+
 async function loadSkinPack() {
   try {
     skinInfo = await invoke("get_skin_info");
@@ -123,19 +136,11 @@ async function loadSkinPack() {
       vImg.src = skinInfo.icons.vinyl_banner;
       vImg.style.display = "block";
     }
-    // Apply NW-WM1 transport icons
-    if (skinInfo.icons.btn_prev) {
-      document.getElementById("btn-prev").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_prev}" alt="Prev" />`;
-    }
-    if (skinInfo.icons.btn_next) {
-      document.getElementById("btn-next").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_next}" alt="Next" />`;
-    }
-    if (skinInfo.icons.btn_shuffle) {
-      document.getElementById("btn-shuffle").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_shuffle}" alt="Shuffle" />`;
-    }
-    if (skinInfo.icons.btn_repeat_all) {
-      document.getElementById("btn-repeat").innerHTML = `<img class="skin-btn-icon" src="${skinInfo.icons.btn_repeat_all}" alt="Repeat" />`;
-    }
+    // Apply NW-WM1 transport icons safely via DOM nodes (no innerHTML string concatenation)
+    setButtonSkinIcon("btn-prev", skinInfo.icons.btn_prev, "Prev");
+    setButtonSkinIcon("btn-next", skinInfo.icons.btn_next, "Next");
+    setButtonSkinIcon("btn-shuffle", skinInfo.icons.btn_shuffle, "Shuffle");
+    setButtonSkinIcon("btn-repeat", skinInfo.icons.btn_repeat_all, "Repeat");
 
     // Build Sony 9-shell cassette selector bar
     const picker = document.getElementById("cassette-picker");
@@ -302,9 +307,10 @@ async function applyOutputConfig() {
       dsd_mode: dsdMode,
     },
   });
-  // Restart active track seamlessly on new output device/mode
-  if (currentTrackPath && latestSnapshot && latestSnapshot.state === "Playing") {
-    await invoke("play_track", { path: currentTrackPath });
+  // Seamlessly resume active track at its current position on the new output device/mode
+  if (currentTrackPath && latestSnapshot && (latestSnapshot.state === "Playing" || latestSnapshot.state === "Paused")) {
+    const resumeMs = latestSnapshot.position_ms || 0;
+    await invoke("play_track", { path: currentTrackPath, startMs: resumeMs });
   }
 }
 
@@ -411,6 +417,11 @@ async function pollSnapshot() {
     const coverImg = document.getElementById("cover-img");
     const placeholder = document.getElementById("artwork-placeholder");
 
+    if (snap.cover_rev !== lastCoverRev) {
+      lastCoverRev = snap.cover_rev;
+      currentCoverUri = await invoke("get_cover");
+    }
+
     if (snap.track) {
       titleEl.textContent = snap.track.title;
       artistEl.textContent = snap.track.artist;
@@ -419,19 +430,30 @@ async function pollSnapshot() {
       document.getElementById("cassette-title").textContent = snap.track.title;
       document.getElementById("cassette-spec").textContent = fmtSpec(snap.track);
 
-      let bHtml = "";
+      badgesEl.textContent = "";
       if (snap.track.is_hires) {
         if (skinInfo.available && skinInfo.icons.hr_mark) {
-          bHtml += `<img class="hr-mark-img" src="${skinInfo.icons.hr_mark}" alt="Hi-Res AUDIO" />`;
+          const hrImg = document.createElement("img");
+          hrImg.className = "hr-mark-img";
+          hrImg.src = skinInfo.icons.hr_mark;
+          hrImg.alt = "Hi-Res AUDIO";
+          badgesEl.appendChild(hrImg);
         } else {
-          bHtml += `<span class="hr-logo">Hi-Res AUDIO</span>`;
+          const sp = document.createElement("span");
+          sp.className = "hr-logo";
+          sp.textContent = "Hi-Res AUDIO";
+          badgesEl.appendChild(sp);
         }
       }
-      if (snap.track.is_dsd) bHtml += `<span class="hr-logo">DSD DIRECT</span>`;
-      badgesEl.innerHTML = bHtml;
+      if (snap.track.is_dsd) {
+        const sp = document.createElement("span");
+        sp.className = "hr-logo";
+        sp.textContent = "DSD DIRECT";
+        badgesEl.appendChild(sp);
+      }
     }
 
-    const coverSrc = snap.cover_data_uri || (skinInfo.available ? skinInfo.icons.default_cover : null);
+    const coverSrc = currentCoverUri || (skinInfo.available ? skinInfo.icons.default_cover : null);
     if (coverSrc) {
       if (coverImg.src !== coverSrc) coverImg.src = coverSrc;
       coverImg.style.display = "block";
@@ -771,16 +793,27 @@ async function bootstrap() {
     btnRepeat.classList.toggle("active", repeatOn);
   });
 
-  // Seek slider
+  // Seek slider (pointer + keyboard safe; never sticks in isSeeking=true)
   const seekSlider = document.getElementById("seek-slider");
-  seekSlider.addEventListener("mousedown", () => { isSeeking = true; });
-  seekSlider.addEventListener("mouseup", async () => {
+  const commitSeek = async () => {
     if (latestSnapshot && latestSnapshot.duration_ms > 0) {
       const targetMs = Math.round((parseInt(seekSlider.value, 10) / 1000) * latestSnapshot.duration_ms);
       await invoke("seek_to", { ms: targetMs });
     }
     isSeeking = false;
+  };
+  seekSlider.addEventListener("pointerdown", () => { isSeeking = true; });
+  seekSlider.addEventListener("input", () => {
+    if (latestSnapshot && latestSnapshot.duration_ms > 0) {
+      const previewMs = Math.round((parseInt(seekSlider.value, 10) / 1000) * latestSnapshot.duration_ms);
+      document.getElementById("time-cur").textContent = fmtTime(previewMs);
+    }
   });
+  seekSlider.addEventListener("change", commitSeek);
+  window.addEventListener("pointerup", () => {
+    if (isSeeking) commitSeek();
+  });
+  window.addEventListener("pointercancel", () => { isSeeking = false; });
 
   // Volume slider
   const volSlider = document.getElementById("vol-slider");

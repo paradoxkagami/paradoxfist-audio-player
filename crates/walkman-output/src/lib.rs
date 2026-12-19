@@ -1,4 +1,5 @@
 pub mod asio_out;
+pub mod resampler;
 pub mod wasapi_out;
 
 use serde::{Deserialize, Serialize};

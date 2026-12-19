@@ -76,6 +76,20 @@ impl Biquad64 {
         self.a2 = (1.0 - alpha / a) / a0;
     }
 
+    fn magnitude_at(&self, w0: f64) -> f64 {
+        let cos_w = w0.cos();
+        let sin_w = w0.sin();
+        let cos_2w = (2.0 * w0).cos();
+        let sin_2w = (2.0 * w0).sin();
+        let num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
+        let num_im = -(self.b1 * sin_w + self.b2 * sin_2w);
+        let den_re = 1.0 + self.a1 * cos_w + self.a2 * cos_2w;
+        let den_im = -(self.a1 * sin_w + self.a2 * sin_2w);
+        let num_mag2 = num_re * num_re + num_im * num_im;
+        let den_mag2 = (den_re * den_re + den_im * den_im).max(1e-24);
+        (num_mag2 / den_mag2).sqrt()
+    }
+
     /// Transposed Direct Form II (excellent numerical stability in f64).
     #[inline]
     fn step_l(&mut self, x: f64) -> f64 {
@@ -140,19 +154,33 @@ impl Equalizer10 {
     fn recompute_coeffs(&mut self) {
         // Octave spacing -> Q = 1.414 gives smooth classic Walkman graphic EQ overlap
         let q = 1.414;
-        let mut max_boost = 0.0_f64;
         for (i, &fc) in BAND_FREQS_HZ.iter().enumerate() {
             let g = self.config.gains_db[i] as f64;
-            if g > max_boost {
-                max_boost = g;
-            }
             self.bands[i].set_peaking(self.sample_rate, fc, g, q);
         }
-        self.preamp_lin = if self.config.auto_preamp && max_boost > 0.0 {
-            10.0_f64.powf(-max_boost / 20.0)
+        // Compute true combined cascaded peak gain across 20 Hz..Nyquist so adjacent
+        // overlapping boosts (e.g. Heavy/Pop/Vocal presets) never clip downstream.
+        if self.config.auto_preamp {
+            let nyquist = (self.sample_rate as f64 * 0.49).max(200.0);
+            let f_min = 20.0_f64;
+            let steps = 160usize;
+            let mut max_gain = 1.0_f64;
+            for s in 0..=steps {
+                let frac = s as f64 / steps as f64;
+                let freq = f_min * (nyquist / f_min).powf(frac);
+                let w0 = 2.0 * PI * freq / self.sample_rate as f64;
+                let mut total_mag = 1.0_f64;
+                for band in &self.bands {
+                    total_mag *= band.magnitude_at(w0);
+                }
+                if total_mag > max_gain {
+                    max_gain = total_mag;
+                }
+            }
+            self.preamp_lin = 1.0 / max_gain;
         } else {
-            1.0
-        };
+            self.preamp_lin = 1.0;
+        }
     }
 
     pub fn process_f32(&mut self, pcm: &mut [f32]) {
@@ -166,8 +194,8 @@ impl Equalizer10 {
                 l = band.step_l(l);
                 r = band.step_r(r);
             }
-            frame[0] = (l as f32).clamp(-1.0, 1.0);
-            frame[1] = (r as f32).clamp(-1.0, 1.0);
+            frame[0] = l as f32;
+            frame[1] = r as f32;
         }
     }
 }

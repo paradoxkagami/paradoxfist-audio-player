@@ -134,6 +134,15 @@ impl PcmDecoder {
                 }
                 Err(SymphError::ResetRequired) => {
                     self.decoder.reset();
+                    if let Some(track) = self.format.tracks().iter().find(|t| t.id == self.track_id)
+                    {
+                        if let Some(sr) = track.codec_params.sample_rate {
+                            self.info.sample_rate = sr;
+                        }
+                        if let Some(ch) = track.codec_params.channels {
+                            self.info.channels = ch.count() as u16;
+                        }
+                    }
                     continue;
                 }
                 Err(e) => return Err(PcmError::Symphonia(e)),
@@ -166,9 +175,33 @@ impl PcmDecoder {
                             out.push(s);
                         }
                     } else {
+                        // ITU-R BS.775 stereo downmix for multichannel PCM (e.g. 5.1 / 7.1)
+                        let c_gain = std::f32::consts::FRAC_1_SQRT_2;
+                        let s_gain = std::f32::consts::FRAC_1_SQRT_2;
                         for frame in samples.chunks_exact(ch) {
-                            out.push(frame[0]);
-                            out.push(frame[1]);
+                            let mut l = frame[0];
+                            let mut r = frame[1];
+                            let mut norm = 1.0_f32;
+                            if ch >= 3 {
+                                // Center (idx 2)
+                                l += frame[2] * c_gain;
+                                r += frame[2] * c_gain;
+                                norm += c_gain;
+                            }
+                            if ch >= 6 {
+                                // Surround L/R (idx 4, 5; skip LFE at idx 3)
+                                l += frame[4] * s_gain;
+                                r += frame[5] * s_gain;
+                                norm += s_gain;
+                            }
+                            if ch >= 8 {
+                                // Back surround L/R (idx 6, 7)
+                                l += frame[6] * s_gain;
+                                r += frame[7] * s_gain;
+                                norm += s_gain;
+                            }
+                            out.push(l / norm);
+                            out.push(r / norm);
                         }
                     }
                     return Ok(true);

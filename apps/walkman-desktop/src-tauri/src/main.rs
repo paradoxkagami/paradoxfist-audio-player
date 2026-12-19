@@ -7,7 +7,7 @@ use directories::ProjectDirs;
 use player::{OutputConfig, PlaybackSnapshot, PlayerEngine};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
@@ -124,17 +124,43 @@ fn get_skin_info() -> SkinInfo {
     }
 }
 
+const MAX_SKIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn is_allowed_skin_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 fn get_skin_asset(rel_path: String) -> Option<String> {
-    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.starts_with('\\') {
+    // Reject absolute paths, drive prefixes (e.g. "C:\..." or "C:..."), and parent traversal
+    let rel = Path::new(&rel_path);
+    if rel.is_absolute() {
         return None;
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::ParentDir
+            | Component::CurDir => return None,
+        }
     }
     let root = find_skin_root()?;
-    let full = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if !full.is_file() {
+    let root_canon = std::fs::canonicalize(&root).ok()?;
+    let candidate = root.join(rel);
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    if !canon.starts_with(&root_canon) || !canon.is_file() || !is_allowed_skin_image(&canon) {
         return None;
     }
-    file_to_data_uri(&full)
+    let meta = std::fs::metadata(&canon).ok()?;
+    if meta.len() > MAX_SKIN_FILE_BYTES {
+        return None;
+    }
+    file_to_data_uri(&canon)
 }
 
 #[tauri::command]
@@ -145,6 +171,11 @@ fn list_devices() -> Vec<AudioDeviceInfo> {
 #[tauri::command]
 fn get_state(state: State<'_, AppState>) -> PlaybackSnapshot {
     state.engine.snapshot()
+}
+
+#[tauri::command]
+fn get_cover(state: State<'_, AppState>) -> Option<String> {
+    state.engine.current_cover()
 }
 
 #[tauri::command]
@@ -217,13 +248,13 @@ async fn pick_and_play_file(
     let path = file
         .into_path()
         .map_err(|e| format!("Invalid file path: {}", e))?;
-    state.engine.play(path);
+    state.engine.play(path, 0);
     Ok(true)
 }
 
 #[tauri::command]
-fn play_track(path: String, state: State<'_, AppState>) {
-    state.engine.play(PathBuf::from(path));
+fn play_track(path: String, start_ms: Option<u64>, state: State<'_, AppState>) {
+    state.engine.play(PathBuf::from(path), start_ms.unwrap_or(0));
 }
 
 #[tauri::command]
@@ -234,7 +265,7 @@ fn toggle_pause(state: State<'_, AppState>) {
         player::PlayState::Paused => state.engine.resume(),
         player::PlayState::Stopped => {
             if let Some(t) = snap.track {
-                state.engine.play(PathBuf::from(t.path));
+                state.engine.play(PathBuf::from(t.path), 0);
             }
         }
     }
@@ -279,6 +310,7 @@ fn main() {
             get_skin_asset,
             list_devices,
             get_state,
+            get_cover,
             get_tracks,
             get_folders,
             scan_folder,

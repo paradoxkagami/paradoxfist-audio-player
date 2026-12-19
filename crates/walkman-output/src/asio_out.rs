@@ -1,17 +1,23 @@
 //! Pure-Rust Windows COM ASIO driver loader for Topping DX3 Pro+ & pro USB DACs.
-//! Supports both ASIO PCM (32/24/16-bit/float) and ASIO Native DSD (kAsioSetIoFormat = kASIODSDFormat)
-//! without requiring the proprietary C++ Steinberg ASIO SDK.
+//! Supports ASIO PCM (32/24/16-bit/float with TPDF dither), DoP, and ASIO Native DSD
+//! (`kAsioSetIoFormat = kASIODSDFormat`), with race-free Drop ordering, singleton
+//! protection, atomic whole-frame ringbuf reads, and clean Pause/Flush handling.
 
 use crate::{ActiveStreamInfo, AudioDeviceInfo, OutputBackend, OutputError, SampleFormat};
-use ringbuf::traits::Consumer;
+use ringbuf::traits::{Consumer, Observer};
 use ringbuf::HeapCons;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use walkman_dsp::dither::TpdfDither;
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::System::Com::{
     CLSIDFromString, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_VALUE_TYPE,
 };
 
 #[link(name = "ole32")]
@@ -24,19 +30,13 @@ extern "system" {
         ppv: *mut *mut c_void,
     ) -> i32;
 }
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_READ, REG_VALUE_TYPE,
-};
 
-// Standard Steinberg ASIO constants
 const ASE_OK: i32 = 0;
 const ASE_SUCCESS: i32 = 0x3f4847a0;
 const K_ASIO_SET_IO_FORMAT: i32 = 0x2311_1961;
 const K_ASIO_PCM_FORMAT: i32 = 0;
 const K_ASIO_DSD_FORMAT: i32 = 1;
 
-// ASIO sample types
 const ASIOST_INT16_LSB: i32 = 16;
 const ASIOST_INT24_LSB: i32 = 17;
 const ASIOST_INT32_LSB: i32 = 18;
@@ -138,7 +138,6 @@ const BIT_REVERSE: [u8; 256] = {
     tbl
 };
 
-// Global single active ASIO callback context (ASIO protocol is process-singleton).
 struct AsioCallbackState {
     driver: *mut IAsio,
     buf_l: [*mut u8; 2],
@@ -149,12 +148,37 @@ struct AsioCallbackState {
     is_dop: bool,
     pcm_cons: Option<HeapCons<f32>>,
     raw_cons: Option<HeapCons<u8>>,
+    dither: TpdfDither,
 }
 
 unsafe impl Send for AsioCallbackState {}
 
 static ASIO_STATE: Mutex<Option<AsioCallbackState>> = Mutex::new(None);
+static ASIO_IN_USE: AtomicBool = AtomicBool::new(false);
 static ASIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ASIO_PAUSED: AtomicBool = AtomicBool::new(false);
+static ASIO_FLUSH_REQ: AtomicBool = AtomicBool::new(false);
+
+fn lock_asio_state() -> std::sync::MutexGuard<'static, Option<AsioCallbackState>> {
+    ASIO_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn write_silence_buffers(dst_l: *mut u8, dst_r: *mut u8, frames: usize, sample_type: i32, is_native_dsd: bool) {
+    if is_native_dsd {
+        let nbytes = frames / 8;
+        std::slice::from_raw_parts_mut(dst_l, nbytes).fill(0x69);
+        std::slice::from_raw_parts_mut(dst_r, nbytes).fill(0x69);
+        return;
+    }
+    let bps = match sample_type {
+        ASIOST_INT32_LSB | ASIOST_INT32_LSB24 | ASIOST_FLOAT32_LSB => 4,
+        ASIOST_INT24_LSB => 3,
+        ASIOST_INT16_LSB => 2,
+        _ => 4,
+    };
+    std::slice::from_raw_parts_mut(dst_l, frames * bps).fill(0);
+    std::slice::from_raw_parts_mut(dst_r, frames * bps).fill(0);
+}
 
 extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32) {
     if !ASIO_ACTIVE.load(Ordering::Acquire) {
@@ -162,137 +186,170 @@ extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32)
     }
     let idx = (double_buffer_index & 1) as usize;
     if let Ok(mut guard) = ASIO_STATE.try_lock() {
-        if let Some(st) = guard.as_mut() {
-            let dst_l = st.buf_l[idx];
-            let dst_r = st.buf_r[idx];
-            let frames = st.buffer_samples;
-            unsafe {
-                if st.is_native_dsd {
-                    // In ASIO DSD mode, buffer_samples is in 1-bit DSD samples -> frames / 8 bytes per channel
-                    let nbytes = frames / 8;
-                    let slice_l = std::slice::from_raw_parts_mut(dst_l, nbytes);
-                    let slice_r = std::slice::from_raw_parts_mut(dst_r, nbytes);
-                    let reverse = st.sample_type == ASIOST_DSD_INT8_LSB1;
-                    if let Some(cons) = st.raw_cons.as_mut() {
-                        // Ring buffer holds interleaved [L_byte, R_byte] pairs (MSB first)
-                        for i in 0..nbytes {
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if !ASIO_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let dst_l = st.buf_l[idx];
+        let dst_r = st.buf_r[idx];
+        let frames = st.buffer_samples;
+
+        // Handle seek flush atomically on the consumer side
+        if ASIO_FLUSH_REQ.swap(false, Ordering::AcqRel) {
+            if let Some(c) = st.pcm_cons.as_mut() {
+                c.clear();
+            }
+            if let Some(c) = st.raw_cons.as_mut() {
+                c.clear();
+            }
+        }
+
+        unsafe {
+            if ASIO_PAUSED.load(Ordering::Acquire) {
+                write_silence_buffers(dst_l, dst_r, frames, st.sample_type, st.is_native_dsd);
+            } else if st.is_native_dsd {
+                let nbytes = frames / 8;
+                let slice_l = std::slice::from_raw_parts_mut(dst_l, nbytes);
+                let slice_r = std::slice::from_raw_parts_mut(dst_r, nbytes);
+                let reverse = st.sample_type == ASIOST_DSD_INT8_LSB1;
+                if let Some(cons) = st.raw_cons.as_mut() {
+                    // Atomic whole-pair read: never pop L without R
+                    for i in 0..nbytes {
+                        if cons.occupied_len() >= 2 {
                             let lb = cons.try_pop().unwrap_or(0x69);
                             let rb = cons.try_pop().unwrap_or(0x69);
                             slice_l[i] = if reverse { BIT_REVERSE[lb as usize] } else { lb };
                             slice_r[i] = if reverse { BIT_REVERSE[rb as usize] } else { rb };
-                        }
-                    } else {
-                        slice_l.fill(0x69);
-                        slice_r.fill(0x69);
-                    }
-                } else if st.is_dop {
-                    // Raw 32-bit LE DoP frames in raw_cons (8 bytes/stereo frame)
-                    if let Some(cons) = st.raw_cons.as_mut() {
-                        match st.sample_type {
-                            ASIOST_INT32_LSB | ASIOST_INT32_LSB24 => {
-                                let sl = std::slice::from_raw_parts_mut(dst_l, frames * 4);
-                                let sr = std::slice::from_raw_parts_mut(dst_r, frames * 4);
-                                for f in 0..frames {
-                                    let mut tmp = [0u8; 8];
-                                    let mut ok = true;
-                                    for b in &mut tmp {
-                                        if let Some(v) = cons.try_pop() {
-                                            *b = v;
-                                        } else {
-                                            ok = false;
-                                        }
-                                    }
-                                    if ok {
-                                        sl[f * 4..f * 4 + 4].copy_from_slice(&tmp[0..4]);
-                                        sr[f * 4..f * 4 + 4].copy_from_slice(&tmp[4..8]);
-                                    } else {
-                                        sl[f * 4..f * 4 + 4].fill(0);
-                                        sr[f * 4..f * 4 + 4].fill(0);
-                                    }
-                                }
-                            }
-                            ASIOST_INT24_LSB => {
-                                let sl = std::slice::from_raw_parts_mut(dst_l, frames * 3);
-                                let sr = std::slice::from_raw_parts_mut(dst_r, frames * 3);
-                                for f in 0..frames {
-                                    let mut tmp = [0u8; 8];
-                                    let mut ok = true;
-                                    for b in &mut tmp {
-                                        if let Some(v) = cons.try_pop() {
-                                            *b = v;
-                                        } else {
-                                            ok = false;
-                                        }
-                                    }
-                                    if ok {
-                                        sl[f * 3..f * 3 + 3].copy_from_slice(&tmp[1..4]);
-                                        sr[f * 3..f * 3 + 3].copy_from_slice(&tmp[5..8]);
-                                    } else {
-                                        sl[f * 3..f * 3 + 3].fill(0);
-                                        sr[f * 3..f * 3 + 3].fill(0);
-                                    }
-                                }
-                            }
-                            _ => {}
+                        } else {
+                            slice_l[i] = 0x69;
+                            slice_r[i] = 0x69;
                         }
                     }
-                } else if let Some(cons) = st.pcm_cons.as_mut() {
+                } else {
+                    slice_l.fill(0x69);
+                    slice_r.fill(0x69);
+                }
+            } else if st.is_dop {
+                if let Some(cons) = st.raw_cons.as_mut() {
                     match st.sample_type {
                         ASIOST_INT32_LSB | ASIOST_INT32_LSB24 => {
-                            let sl = std::slice::from_raw_parts_mut(dst_l as *mut i32, frames);
-                            let sr = std::slice::from_raw_parts_mut(dst_r as *mut i32, frames);
-                            let mask = if st.sample_type == ASIOST_INT32_LSB24 {
-                                !0xFF_i32
-                            } else {
-                                !0_i32
-                            };
+                            let sl = std::slice::from_raw_parts_mut(dst_l, frames * 4);
+                            let sr = std::slice::from_raw_parts_mut(dst_r, frames * 4);
                             for f in 0..frames {
-                                let l = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                let r = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                sl[f] = ((l as f64 * 2_147_483_647.0).round() as i32) & mask;
-                                sr[f] = ((r as f64 * 2_147_483_647.0).round() as i32) & mask;
+                                // Only pop when a complete 8-byte stereo DoP frame is available
+                                if cons.occupied_len() >= 8 {
+                                    let mut tmp = [0u8; 8];
+                                    cons.pop_slice(&mut tmp);
+                                    sl[f * 4..f * 4 + 4].copy_from_slice(&tmp[0..4]);
+                                    sr[f * 4..f * 4 + 4].copy_from_slice(&tmp[4..8]);
+                                } else {
+                                    sl[f * 4..f * 4 + 4].fill(0);
+                                    sr[f * 4..f * 4 + 4].fill(0);
+                                }
                             }
                         }
                         ASIOST_INT24_LSB => {
                             let sl = std::slice::from_raw_parts_mut(dst_l, frames * 3);
                             let sr = std::slice::from_raw_parts_mut(dst_r, frames * 3);
                             for f in 0..frames {
-                                let l = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                let r = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                let ql = (l * 8_388_607.0).round() as i32;
-                                let qr = (r * 8_388_607.0).round() as i32;
-                                sl[f * 3] = (ql & 0xFF) as u8;
-                                sl[f * 3 + 1] = ((ql >> 8) & 0xFF) as u8;
-                                sl[f * 3 + 2] = ((ql >> 16) & 0xFF) as u8;
-                                sr[f * 3] = (qr & 0xFF) as u8;
-                                sr[f * 3 + 1] = ((qr >> 8) & 0xFF) as u8;
-                                sr[f * 3 + 2] = ((qr >> 16) & 0xFF) as u8;
+                                if cons.occupied_len() >= 8 {
+                                    let mut tmp = [0u8; 8];
+                                    cons.pop_slice(&mut tmp);
+                                    sl[f * 3..f * 3 + 3].copy_from_slice(&tmp[1..4]);
+                                    sr[f * 3..f * 3 + 3].copy_from_slice(&tmp[5..8]);
+                                } else {
+                                    sl[f * 3..f * 3 + 3].fill(0);
+                                    sr[f * 3..f * 3 + 3].fill(0);
+                                }
                             }
                         }
-                        ASIOST_FLOAT32_LSB => {
-                            let sl = std::slice::from_raw_parts_mut(dst_l as *mut f32, frames);
-                            let sr = std::slice::from_raw_parts_mut(dst_r as *mut f32, frames);
-                            for f in 0..frames {
-                                sl[f] = cons.try_pop().unwrap_or(0.0);
-                                sr[f] = cons.try_pop().unwrap_or(0.0);
-                            }
+                        _ => {
+                            write_silence_buffers(dst_l, dst_r, frames, st.sample_type, false);
                         }
-                        ASIOST_INT16_LSB => {
-                            let sl = std::slice::from_raw_parts_mut(dst_l as *mut i16, frames);
-                            let sr = std::slice::from_raw_parts_mut(dst_r as *mut i16, frames);
-                            for f in 0..frames {
-                                let l = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                let r = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                                sl[f] = (l * 32767.0).round() as i16;
-                                sr[f] = (r * 32767.0).round() as i16;
-                            }
-                        }
-                        _ => {}
                     }
                 }
-                if !st.driver.is_null() {
-                    ((*(*st.driver).vtbl).output_ready)(st.driver as *mut c_void);
+            } else if let Some(cons) = st.pcm_cons.as_mut() {
+                match st.sample_type {
+                    ASIOST_INT32_LSB | ASIOST_INT32_LSB24 => {
+                        let sl = std::slice::from_raw_parts_mut(dst_l as *mut i32, frames);
+                        let sr = std::slice::from_raw_parts_mut(dst_r as *mut i32, frames);
+                        let mask = if st.sample_type == ASIOST_INT32_LSB24 {
+                            !0xFF_i32
+                        } else {
+                            !0_i32
+                        };
+                        for f in 0..frames {
+                            let (l, r) = if cons.occupied_len() >= 2 {
+                                let mut pair = [0.0_f32; 2];
+                                cons.pop_slice(&mut pair);
+                                (pair[0].clamp(-1.0, 1.0), pair[1].clamp(-1.0, 1.0))
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            sl[f] = ((l as f64 * 2_147_483_647.0).round() as i32) & mask;
+                            sr[f] = ((r as f64 * 2_147_483_647.0).round() as i32) & mask;
+                        }
+                    }
+                    ASIOST_INT24_LSB => {
+                        let sl = std::slice::from_raw_parts_mut(dst_l, frames * 3);
+                        let sr = std::slice::from_raw_parts_mut(dst_r, frames * 3);
+                        for f in 0..frames {
+                            let (l, r) = if cons.occupied_len() >= 2 {
+                                let mut pair = [0.0_f32; 2];
+                                cons.pop_slice(&mut pair);
+                                (pair[0].clamp(-1.0, 1.0), pair[1].clamp(-1.0, 1.0))
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let ql = (l * 8_388_607.0).round() as i32;
+                            let qr = (r * 8_388_607.0).round() as i32;
+                            sl[f * 3] = (ql & 0xFF) as u8;
+                            sl[f * 3 + 1] = ((ql >> 8) & 0xFF) as u8;
+                            sl[f * 3 + 2] = ((ql >> 16) & 0xFF) as u8;
+                            sr[f * 3] = (qr & 0xFF) as u8;
+                            sr[f * 3 + 1] = ((qr >> 8) & 0xFF) as u8;
+                            sr[f * 3 + 2] = ((qr >> 16) & 0xFF) as u8;
+                        }
+                    }
+                    ASIOST_FLOAT32_LSB => {
+                        let sl = std::slice::from_raw_parts_mut(dst_l as *mut f32, frames);
+                        let sr = std::slice::from_raw_parts_mut(dst_r as *mut f32, frames);
+                        for f in 0..frames {
+                            if cons.occupied_len() >= 2 {
+                                let mut pair = [0.0_f32; 2];
+                                cons.pop_slice(&mut pair);
+                                sl[f] = pair[0];
+                                sr[f] = pair[1];
+                            } else {
+                                sl[f] = 0.0;
+                                sr[f] = 0.0;
+                            }
+                        }
+                    }
+                    ASIOST_INT16_LSB => {
+                        let sl = std::slice::from_raw_parts_mut(dst_l as *mut i16, frames);
+                        let sr = std::slice::from_raw_parts_mut(dst_r as *mut i16, frames);
+                        for f in 0..frames {
+                            let (l, r) = if cons.occupied_len() >= 2 {
+                                let mut pair = [0.0_f32; 2];
+                                cons.pop_slice(&mut pair);
+                                (pair[0], pair[1])
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            sl[f] = st.dither.quantize_i16(l);
+                            sr[f] = st.dither.quantize_i16(r);
+                        }
+                    }
+                    _ => {
+                        write_silence_buffers(dst_l, dst_r, frames, st.sample_type, false);
+                    }
                 }
+            }
+            if !st.driver.is_null() {
+                ((*(*st.driver).vtbl).output_ready)(st.driver as *mut c_void);
             }
         }
     }
@@ -308,11 +365,11 @@ extern "C" fn asio_message(
 ) -> i32 {
     match selector {
         1 => match value {
-            1 | 2 | 3 | 5 | 6 => 1, // kAsioSelectorSupported
+            1 | 2 | 3 | 5 | 6 => 1,
             _ => 0,
         },
-        2 => 2, // kAsioEngineVersion = 2
-        3 => 1, // kAsioResetRequest
+        2 => 2,
+        3 => 1,
         _ => 0,
     }
 }
@@ -333,7 +390,6 @@ static ASIO_CALLBACKS: AsioCallbacks = AsioCallbacks {
     buffer_switch_time_info: asio_buffer_switch_time_info,
 };
 
-/// Enumerates 64-bit ASIO drivers from `HKLM\SOFTWARE\ASIO`.
 pub fn list_asio_drivers() -> Vec<AudioDeviceInfo> {
     let mut results = Vec::new();
     unsafe {
@@ -423,9 +479,41 @@ pub struct AsioStream {
 unsafe impl Send for AsioStream {}
 
 impl AsioStream {
-    /// Opens an ASIO driver by CLSID string (e.g. Topping DX3 Pro+ `{6D241B5E-CF73-4043-A85F-EF11D4670955}`).
-    /// Supports PCM (`pcm_cons`), DoP (`raw_cons` + `is_dop=true`), and Native DSD (`raw_cons` + `is_native_dsd=true`).
     pub fn open(
+        clsid_str: &str,
+        device_name: &str,
+        sample_rate: u32,
+        is_native_dsd: bool,
+        is_dop: bool,
+        pcm_cons: Option<HeapCons<f32>>,
+        raw_cons: Option<HeapCons<u8>>,
+    ) -> Result<Self, OutputError> {
+        // Singleton guard: ASIO driver callbacks are process-global
+        if ASIO_IN_USE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(OutputError::Asio(
+                "Another ASIO stream is already active".into(),
+            ));
+        }
+
+        let res = Self::open_inner(
+            clsid_str,
+            device_name,
+            sample_rate,
+            is_native_dsd,
+            is_dop,
+            pcm_cons,
+            raw_cons,
+        );
+        if res.is_err() {
+            ASIO_IN_USE.store(false, Ordering::Release);
+        }
+        res
+    }
+
+    fn open_inner(
         clsid_str: &str,
         device_name: &str,
         sample_rate: u32,
@@ -437,10 +525,10 @@ impl AsioStream {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let h_clsid = HSTRING::from(clsid_str);
-            let clsid = CLSIDFromString(PCWSTR(h_clsid.as_ptr()))
-                .map_err(|e| OutputError::Asio(format!("Invalid ASIO CLSID {}: {}", clsid_str, e)))?;
+            let clsid = CLSIDFromString(PCWSTR(h_clsid.as_ptr())).map_err(|e| {
+                OutputError::Asio(format!("Invalid ASIO CLSID {}: {}", clsid_str, e))
+            })?;
 
-            // In Steinberg ASIO, the COM IID equals the driver's CLSID
             let mut raw_ptr: *mut c_void = ptr::null_mut();
             let hr = CoCreateInstance(
                 &clsid,
@@ -468,7 +556,6 @@ impl AsioStream {
                 return Err(OutputError::Asio(format!("ASIO init failed: {}", err_str)));
             }
 
-            // Switch IO format: Native DSD vs PCM (used for both PCM & DoP)
             let mut io_fmt = AsioIoFormat {
                 format_type: if is_native_dsd {
                     K_ASIO_DSD_FORMAT
@@ -510,17 +597,108 @@ impl AsioStream {
                 return Err(OutputError::Asio("ASIO getBufferSize failed".into()));
             }
             let buf_sz = pref_sz.max(min_sz).max(256);
+            if is_native_dsd && (buf_sz % 8 != 0) {
+                (vtbl.release)(raw_ptr);
+                return Err(OutputError::Asio(format!(
+                    "ASIO DSD buffer size {} is not 8-bit aligned",
+                    buf_sz
+                )));
+            }
 
             let mut ch_info = AsioChannelInfo {
                 channel: 0,
                 is_input: 0,
                 is_active: 0,
                 channel_group: 0,
-                sample_type: 0,
+                sample_type: -1,
                 name: [0u8; 32],
             };
-            let _ = (vtbl.get_channel_info)(raw_ptr, &mut ch_info);
+            let ch_rc = (vtbl.get_channel_info)(raw_ptr, &mut ch_info);
+            if ch_rc != ASE_OK && ch_rc != ASE_SUCCESS {
+                (vtbl.release)(raw_ptr);
+                return Err(OutputError::Asio(format!(
+                    "ASIO getChannelInfo failed (rc={})",
+                    ch_rc
+                )));
+            }
             let stype = ch_info.sample_type;
+
+            // Validate sample_type strictly before creating buffers
+            let (sfmt, bits, mode_str) = if is_native_dsd {
+                match stype {
+                    ASIOST_DSD_INT8_LSB1 | ASIOST_DSD_INT8_MSB1 | ASIOST_DSD_INT8_NER8 => (
+                        SampleFormat::NativeDsd,
+                        1u16,
+                        format!(
+                            "ASIO Native DSD {:.2} MHz (type {})",
+                            sample_rate as f64 / 1_000_000.0,
+                            stype
+                        ),
+                    ),
+                    other => {
+                        (vtbl.release)(raw_ptr);
+                        return Err(OutputError::Asio(format!(
+                            "Unsupported ASIO DSD sample_type={}",
+                            other
+                        )));
+                    }
+                }
+            } else if is_dop {
+                match stype {
+                    ASIOST_INT32_LSB | ASIOST_INT32_LSB24 => (
+                        SampleFormat::Dop32,
+                        24u16,
+                        format!("ASIO DoP {} Hz (32-bit)", sample_rate),
+                    ),
+                    ASIOST_INT24_LSB => (
+                        SampleFormat::Dop24,
+                        24u16,
+                        format!("ASIO DoP {} Hz (24-bit)", sample_rate),
+                    ),
+                    other => {
+                        (vtbl.release)(raw_ptr);
+                        return Err(OutputError::Asio(format!(
+                            "Unsupported ASIO DoP sample_type={}",
+                            other
+                        )));
+                    }
+                }
+            } else {
+                match stype {
+                    ASIOST_INT32_LSB => (
+                        SampleFormat::I32,
+                        32,
+                        format!("ASIO {} Hz / 32-bit PCM", sample_rate),
+                    ),
+                    ASIOST_INT32_LSB24 => (
+                        SampleFormat::I24In32,
+                        24,
+                        format!("ASIO {} Hz / 24-in-32 PCM", sample_rate),
+                    ),
+                    ASIOST_INT24_LSB => (
+                        SampleFormat::I24Packed,
+                        24,
+                        format!("ASIO {} Hz / 24-bit PCM", sample_rate),
+                    ),
+                    ASIOST_FLOAT32_LSB => (
+                        SampleFormat::F32,
+                        32,
+                        format!("ASIO {} Hz / 32-bit float", sample_rate),
+                    ),
+                    ASIOST_INT16_LSB => (
+                        SampleFormat::I16,
+                        16,
+                        format!("ASIO {} Hz / 16-bit PCM", sample_rate),
+                    ),
+                    other => {
+                        (vtbl.release)(raw_ptr);
+                        return Err(OutputError::Asio(format!(
+                            "Unsupported ASIO PCM sample_type={}",
+                            other
+                        )));
+                    }
+                }
+            };
 
             let mut buf_infos = [
                 AsioBufferInfo {
@@ -549,58 +727,10 @@ impl AsioStream {
                 )));
             }
 
-            let (sfmt, bits, mode_str) = if is_native_dsd {
-                (
-                    SampleFormat::NativeDsd,
-                    1u16,
-                    format!(
-                        "ASIO Native DSD {:.2} MHz (type {})",
-                        sample_rate as f64 / 1_000_000.0,
-                        stype
-                    ),
-                )
-            } else if is_dop {
-                let sf = if stype == ASIOST_INT24_LSB {
-                    SampleFormat::Dop24
-                } else {
-                    SampleFormat::Dop32
-                };
-                (sf, 24u16, format!("ASIO DoP {} Hz", sample_rate))
-            } else {
-                match stype {
-                    ASIOST_INT32_LSB => (
-                        SampleFormat::I32,
-                        32,
-                        format!("ASIO {} Hz / 32-bit PCM", sample_rate),
-                    ),
-                    ASIOST_INT32_LSB24 => (
-                        SampleFormat::I24In32,
-                        24,
-                        format!("ASIO {} Hz / 24-in-32 PCM", sample_rate),
-                    ),
-                    ASIOST_INT24_LSB => (
-                        SampleFormat::I24Packed,
-                        24,
-                        format!("ASIO {} Hz / 24-bit PCM", sample_rate),
-                    ),
-                    ASIOST_FLOAT32_LSB => (
-                        SampleFormat::F32,
-                        32,
-                        format!("ASIO {} Hz / 32-bit float", sample_rate),
-                    ),
-                    _ => (
-                        SampleFormat::I16,
-                        16,
-                        format!("ASIO {} Hz / 16-bit PCM", sample_rate),
-                    ),
-                }
-            };
-
-            let _ = ASIOST_DSD_INT8_MSB1;
-            let _ = ASIOST_DSD_INT8_NER8;
-
+            ASIO_PAUSED.store(false, Ordering::Release);
+            ASIO_FLUSH_REQ.store(false, Ordering::Release);
             {
-                let mut guard = ASIO_STATE.lock().unwrap();
+                let mut guard = lock_asio_state();
                 *guard = Some(AsioCallbackState {
                     driver,
                     buf_l: [
@@ -617,16 +747,17 @@ impl AsioStream {
                     is_dop,
                     pcm_cons,
                     raw_cons,
+                    dither: TpdfDither::new(),
                 });
             }
             ASIO_ACTIVE.store(true, Ordering::Release);
 
             let start_rc = (vtbl.start)(raw_ptr);
             if start_rc != ASE_OK && start_rc != ASE_SUCCESS {
-                ASIO_ACTIVE.store(false, Ordering::Release);
+                ASIO_ACTIVE.store(false, Ordering::SeqCst);
+                *lock_asio_state() = None;
                 let _ = (vtbl.dispose_buffers)(raw_ptr);
                 (vtbl.release)(raw_ptr);
-                *ASIO_STATE.lock().unwrap() = None;
                 return Err(OutputError::Asio(format!(
                     "ASIO start failed (rc={})",
                     start_rc
@@ -648,6 +779,14 @@ impl AsioStream {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        ASIO_PAUSED.store(paused, Ordering::Release);
+    }
+
+    pub fn request_flush(&self) {
+        ASIO_FLUSH_REQ.store(true, Ordering::Release);
+    }
+
     pub fn info(&self) -> &ActiveStreamInfo {
         &self.info
     }
@@ -659,19 +798,31 @@ impl AsioStream {
 
 impl Drop for AsioStream {
     fn drop(&mut self) {
-        ASIO_ACTIVE.store(false, Ordering::Release);
+        // Strict race-free teardown order:
+        // 1. Stop driver callbacks first;
+        // 2. Flip ASIO_ACTIVE = false;
+        // 3. Acquire ASIO_STATE mutex to guarantee any in-flight callback has exited, then clear state;
+        // 4. Dispose ASIO buffers & release COM driver;
+        // 5. Release singleton guard.
         unsafe {
             if !self.driver.is_null() {
                 let raw_ptr = self.driver as *mut c_void;
                 let vtbl = &*(*self.driver).vtbl;
                 let _ = (vtbl.stop)(raw_ptr);
+                ASIO_ACTIVE.store(false, Ordering::SeqCst);
+                ASIO_PAUSED.store(false, Ordering::Release);
+                {
+                    let mut guard = lock_asio_state();
+                    *guard = None;
+                }
                 let _ = (vtbl.dispose_buffers)(raw_ptr);
-                let _ = (vtbl.release)(raw_ptr);
+                (vtbl.release)(raw_ptr);
                 self.driver = ptr::null_mut();
+            } else {
+                ASIO_ACTIVE.store(false, Ordering::SeqCst);
+                *lock_asio_state() = None;
             }
         }
-        if let Ok(mut guard) = ASIO_STATE.lock() {
-            *guard = None;
-        }
+        ASIO_IN_USE.store(false, Ordering::Release);
     }
 }

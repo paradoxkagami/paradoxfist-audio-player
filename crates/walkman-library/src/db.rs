@@ -72,6 +72,20 @@ impl LibraryDb {
         }
     }
 
+    pub fn begin_transaction(&self) -> Result<(), LibraryError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    pub fn commit_transaction(&self) -> Result<(), LibraryError> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback_transaction(&self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
+
     pub fn upsert_track(&self, t: &TrackRecord) -> Result<(), LibraryError> {
         self.conn.execute(
             "INSERT INTO tracks (
