@@ -250,13 +250,20 @@ async fn pick_and_play_file(
     let path = file
         .into_path()
         .map_err(|e| format!("Invalid file path: {}", e))?;
-    state.engine.play(path, 0);
+    state.engine.play(path, 0, false);
     Ok(true)
 }
 
 #[tauri::command]
-fn play_track(path: String, start_ms: Option<u64>, state: State<'_, AppState>) {
-    state.engine.play(PathBuf::from(path), start_ms.unwrap_or(0));
+fn play_track(
+    path: String,
+    start_ms: Option<u64>,
+    start_paused: Option<bool>,
+    state: State<'_, AppState>,
+) {
+    state
+        .engine
+        .play(PathBuf::from(path), start_ms.unwrap_or(0), start_paused.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -267,7 +274,7 @@ fn toggle_pause(state: State<'_, AppState>) {
         player::PlayState::Paused => state.engine.resume(),
         player::PlayState::Stopped => {
             if let Some(t) = snap.track {
-                state.engine.play(PathBuf::from(t.path), 0);
+                state.engine.play(PathBuf::from(t.path), 0, false);
             }
         }
     }
@@ -350,7 +357,7 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                     player::PlayState::Paused => state.engine.resume(),
                     player::PlayState::Stopped => {
                         if let Some(t) = snap.track {
-                            state.engine.play(PathBuf::from(t.path), 0);
+                            state.engine.play(PathBuf::from(t.path), 0, false);
                         }
                     }
                 }
@@ -359,7 +366,9 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
                 app.state::<AppState>().engine.stop();
             }
             "tray_quit" => {
-                app.state::<AppState>().engine.stop();
+                app.state::<AppState>()
+                    .engine
+                    .shutdown(std::time::Duration::from_millis(1500));
                 app.exit(0);
             }
             _ => {}
@@ -386,15 +395,30 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Resolves SQLite library path. In portable green mode (when `portable.flag` or a `data/`
+/// folder exists alongside the executable), keeps `library.db` self-contained in `<exe_dir>/data/`.
+fn resolve_db_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let data_dir = dir.join("data");
+            if dir.join("portable.flag").is_file() || data_dir.is_dir() {
+                let _ = std::fs::create_dir_all(&data_dir);
+                return data_dir.join("library.db");
+            }
+        }
+    }
+    ProjectDirs::from("com", "local", "walkman-rs")
+        .map(|d| d.data_local_dir().join("library.db"))
+        .unwrap_or_else(|| PathBuf::from("walkman_library.db"))
+}
+
 fn main() {
     env_logger::init();
-    let db_path = ProjectDirs::from("com", "local", "walkman-rs")
-        .map(|d| d.data_local_dir().join("library.db"))
-        .unwrap_or_else(|| PathBuf::from("walkman_library.db"));
+    let db_path = resolve_db_path();
     let db = LibraryDb::open(&db_path).expect("failed to open library SQLite DB");
     let engine = PlayerEngine::new();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             setup_system_tray(app)?;
@@ -427,6 +451,15 @@ fn main() {
             is_fullscreen,
             minimize_to_tray,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Walkman RS");
+        .build(tauri::generate_context!())
+        .expect("error while building Walkman RS");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            app_handle
+                .state::<AppState>()
+                .engine
+                .shutdown(std::time::Duration::from_millis(1500));
+        }
+    });
 }

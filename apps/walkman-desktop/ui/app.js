@@ -307,10 +307,11 @@ async function applyOutputConfig() {
       dsd_mode: dsdMode,
     },
   });
-  // Seamlessly resume active track at its current position on the new output device/mode
+  // Seamlessly apply new output device/mode while preserving both position AND Paused state
   if (currentTrackPath && latestSnapshot && (latestSnapshot.state === "Playing" || latestSnapshot.state === "Paused")) {
     const resumeMs = latestSnapshot.position_ms || 0;
-    await invoke("play_track", { path: currentTrackPath, startMs: resumeMs });
+    const startPaused = latestSnapshot.state === "Paused";
+    await invoke("play_track", { path: currentTrackPath, startMs: resumeMs, startPaused });
   }
 }
 
@@ -786,8 +787,9 @@ async function bootstrap() {
     btnRepeat.classList.toggle("active", repeatOn);
   });
 
-  // Seek slider (pointer + keyboard safe; never sticks in isSeeking=true)
+  // Seek slider (pointer + keyboard safe; emits exactly one seek_to per drag or key change)
   const seekSlider = document.getElementById("seek-slider");
+  let suppressNextSeekChange = false;
   const commitSeek = async () => {
     if (latestSnapshot && latestSnapshot.duration_ms > 0) {
       const targetMs = Math.round((parseInt(seekSlider.value, 10) / 1000) * latestSnapshot.duration_ms);
@@ -795,18 +797,34 @@ async function bootstrap() {
     }
     isSeeking = false;
   };
-  seekSlider.addEventListener("pointerdown", () => { isSeeking = true; });
+  seekSlider.addEventListener("pointerdown", () => {
+    isSeeking = true;
+    suppressNextSeekChange = false;
+  });
   seekSlider.addEventListener("input", () => {
     if (latestSnapshot && latestSnapshot.duration_ms > 0) {
       const previewMs = Math.round((parseInt(seekSlider.value, 10) / 1000) * latestSnapshot.duration_ms);
       document.getElementById("time-cur").textContent = fmtTime(previewMs);
     }
   });
-  seekSlider.addEventListener("change", commitSeek);
-  window.addEventListener("pointerup", () => {
-    if (isSeeking) commitSeek();
+  seekSlider.addEventListener("change", () => {
+    if (suppressNextSeekChange) {
+      suppressNextSeekChange = false;
+      return;
+    }
+    commitSeek();
   });
-  window.addEventListener("pointercancel", () => { isSeeking = false; });
+  window.addEventListener("pointerup", () => {
+    if (isSeeking) {
+      suppressNextSeekChange = true;
+      commitSeek();
+      setTimeout(() => { suppressNextSeekChange = false; }, 0);
+    }
+  });
+  window.addEventListener("pointercancel", () => {
+    isSeeking = false;
+    suppressNextSeekChange = false;
+  });
 
   // Volume slider
   const volSlider = document.getElementById("vol-slider");

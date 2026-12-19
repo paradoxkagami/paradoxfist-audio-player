@@ -208,8 +208,28 @@ fn parse_dsd_metadata(
         if &fmt[0..4] != b"fmt " {
             return None;
         }
+        let fmt_size = u64::from_le_bytes(fmt[4..12].try_into().ok()?);
+        if fmt_size < 52 {
+            return None;
+        }
+        let format_id = u32::from_le_bytes(fmt[16..20].try_into().ok()?);
         channels = u32::from_le_bytes(fmt[24..28].try_into().ok()?) as u16;
         sample_rate = u32::from_le_bytes(fmt[28..32].try_into().ok()?);
+        let bits_per_sample = u32::from_le_bytes(fmt[32..36].try_into().ok()?);
+        if format_id != 0
+            || channels != 2
+            || sample_rate < 2_822_400
+            || (bits_per_sample != 1 && bits_per_sample != 8)
+        {
+            return None;
+        }
+        if dsd_sz
+            .checked_add(fmt_size)
+            .and_then(|p| p.checked_add(12))
+            .is_none_or(|end| end > file_len)
+        {
+            return None;
+        }
         let sample_count = u64::from_le_bytes(fmt[36..44].try_into().ok()?);
         if sample_rate > 0 {
             duration_ms = ((sample_count as u128 * 1000) / sample_rate as u128) as u64;
@@ -229,6 +249,7 @@ fn parse_dsd_metadata(
             .unwrap_or(file_len);
         let mut pos = 16u64;
         let mut data_bytes = 0u64;
+        let mut compression = *b"DSD ";
         let mut ch_hdr = [0u8; 12];
         while pos.checked_add(12).is_some_and(|he| he <= form_end) {
             file.seek(SeekFrom::Start(pos)).ok()?;
@@ -268,6 +289,8 @@ fn parse_dsd_metadata(
                             let mut ch = [0u8; 2];
                             file.read_exact(&mut ch).ok()?;
                             channels = u16::from_be_bytes(ch);
+                        } else if sid == b"CMPR" && ssz >= 4 {
+                            file.read_exact(&mut compression).ok()?;
                         }
                         let Some(next_sp) = send.checked_add(ssz & 1) else {
                             break;
@@ -291,10 +314,11 @@ fn parse_dsd_metadata(
             }
             pos = next_pos;
         }
-        if sample_rate > 0 && channels > 0 {
-            let sample_count = data_bytes.saturating_mul(8) / channels as u64;
-            duration_ms = ((sample_count as u128 * 1000) / sample_rate as u128) as u64;
+        if &compression != b"DSD " || channels != 2 || sample_rate < 2_822_400 || data_bytes == 0 {
+            return None;
         }
+        let sample_count = data_bytes.saturating_mul(8) / channels as u64;
+        duration_ms = ((sample_count as u128 * 1000) / sample_rate as u128) as u64;
     }
 
     if sample_rate < 1_000_000 {
@@ -541,4 +565,66 @@ pub fn extract_cover_data_uri(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn scanner_rejects_dst_compressed_dff() {
+        let path = std::env::temp_dir().join("walkman_test_dst.dff");
+        let mut f = File::create(&path).unwrap();
+        // Minimal FRM8/DSD container with PROP/SND (FS=2822400, CHNL=2, CMPR="DST ") + DSD chunk
+        let mut prop_body = Vec::new();
+        prop_body.extend_from_slice(b"SND ");
+        prop_body.extend_from_slice(b"FS  ");
+        prop_body.extend_from_slice(&4u64.to_be_bytes());
+        prop_body.extend_from_slice(&2_822_400u32.to_be_bytes());
+        prop_body.extend_from_slice(b"CHNL");
+        prop_body.extend_from_slice(&2u64.to_be_bytes());
+        prop_body.extend_from_slice(&2u16.to_be_bytes());
+        prop_body.extend_from_slice(b"CMPR");
+        prop_body.extend_from_slice(&4u64.to_be_bytes());
+        prop_body.extend_from_slice(b"DST ");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"DSD ");
+        body.extend_from_slice(b"PROP");
+        body.extend_from_slice(&(prop_body.len() as u64).to_be_bytes());
+        body.extend_from_slice(&prop_body);
+        body.extend_from_slice(b"DSD ");
+        body.extend_from_slice(&16u64.to_be_bytes());
+        body.extend_from_slice(&[0x69u8; 16]);
+
+        f.write_all(b"FRM8").unwrap();
+        f.write_all(&(body.len() as u64).to_be_bytes()).unwrap();
+        f.write_all(&body).unwrap();
+        drop(f);
+
+        let rec = parse_track_metadata(&path, 0, 128);
+        let _ = std::fs::remove_file(&path);
+        assert!(rec.is_none(), "DST-compressed DFF must be rejected by scanner");
+    }
+
+    #[test]
+    fn scanner_rejects_invalid_dsf_bits_and_fmt_size() {
+        let path = std::env::temp_dir().join("walkman_test_bad.dsf");
+        let mut buf = vec![0u8; 104];
+        buf[0..4].copy_from_slice(b"DSD ");
+        buf[4..12].copy_from_slice(&28u64.to_le_bytes());
+        buf[28..32].copy_from_slice(b"fmt ");
+        buf[32..40].copy_from_slice(&52u64.to_le_bytes());
+        buf[52..56].copy_from_slice(&2u32.to_le_bytes()); // channels = 2
+        buf[56..60].copy_from_slice(&2_822_400u32.to_le_bytes());
+        buf[60..64].copy_from_slice(&4u32.to_le_bytes()); // invalid bits_per_sample = 4
+        buf[80..84].copy_from_slice(b"data");
+        buf[84..92].copy_from_slice(&24u64.to_le_bytes());
+        std::fs::write(&path, &buf).unwrap();
+
+        let rec = parse_track_metadata(&path, 0, buf.len() as i64);
+        let _ = std::fs::remove_file(&path);
+        assert!(rec.is_none(), "DSF with bits_per_sample=4 must be rejected");
+    }
 }

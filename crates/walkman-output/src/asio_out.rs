@@ -44,6 +44,8 @@ const ASIOST_FLOAT32_LSB: i32 = 19;
 const ASIOST_INT32_LSB24: i32 = 23;
 const ASIOST_DSD_INT8_LSB1: i32 = 32;
 const ASIOST_DSD_INT8_MSB1: i32 = 33;
+// Note: ASIOSTDSDInt8NER8 (40) is 1-sample-per-byte unpacked DSD (not 8 packed 1-bit samples/byte)
+// and is intentionally rejected so player.rs falls back cleanly to DoP or DSD->PCM.
 const ASIOST_DSD_INT8_NER8: i32 = 40;
 
 #[repr(C)]
@@ -157,7 +159,6 @@ static ASIO_STATE: Mutex<Option<AsioCallbackState>> = Mutex::new(None);
 static ASIO_IN_USE: AtomicBool = AtomicBool::new(false);
 static ASIO_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ASIO_PAUSED: AtomicBool = AtomicBool::new(false);
-static ASIO_FLUSH_REQ: AtomicBool = AtomicBool::new(false);
 
 fn lock_asio_state() -> std::sync::MutexGuard<'static, Option<AsioCallbackState>> {
     ASIO_STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -195,16 +196,6 @@ extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32)
         let dst_l = st.buf_l[idx];
         let dst_r = st.buf_r[idx];
         let frames = st.buffer_samples;
-
-        // Handle seek flush atomically on the consumer side
-        if ASIO_FLUSH_REQ.swap(false, Ordering::AcqRel) {
-            if let Some(c) = st.pcm_cons.as_mut() {
-                c.clear();
-            }
-            if let Some(c) = st.raw_cons.as_mut() {
-                c.clear();
-            }
-        }
 
         unsafe {
             if ASIO_PAUSED.load(Ordering::Acquire) {
@@ -626,7 +617,7 @@ impl AsioStream {
             // Validate sample_type strictly before creating buffers
             let (sfmt, bits, mode_str) = if is_native_dsd {
                 match stype {
-                    ASIOST_DSD_INT8_LSB1 | ASIOST_DSD_INT8_MSB1 | ASIOST_DSD_INT8_NER8 => (
+                    ASIOST_DSD_INT8_LSB1 | ASIOST_DSD_INT8_MSB1 => (
                         SampleFormat::NativeDsd,
                         1u16,
                         format!(
@@ -635,6 +626,12 @@ impl AsioStream {
                             stype
                         ),
                     ),
+                    ASIOST_DSD_INT8_NER8 => {
+                        (vtbl.release)(raw_ptr);
+                        return Err(OutputError::Asio(
+                            "ASIO DSD sample_type=40 (DSDInt8NER8, 1-sample-per-byte) is unsupported; use DoP or DSD->PCM".into(),
+                        ));
+                    }
                     other => {
                         (vtbl.release)(raw_ptr);
                         return Err(OutputError::Asio(format!(
@@ -728,7 +725,6 @@ impl AsioStream {
             }
 
             ASIO_PAUSED.store(false, Ordering::Release);
-            ASIO_FLUSH_REQ.store(false, Ordering::Release);
             {
                 let mut guard = lock_asio_state();
                 *guard = Some(AsioCallbackState {
@@ -783,8 +779,23 @@ impl AsioStream {
         ASIO_PAUSED.store(paused, Ordering::Release);
     }
 
-    pub fn request_flush(&self) {
-        ASIO_FLUSH_REQ.store(true, Ordering::Release);
+    /// Synchronously clears the consumer ring buffer before the producer pushes post-seek audio.
+    /// Acquiring `ASIO_STATE` guarantees no concurrent callback reads the consumer while clearing,
+    /// eliminating the race where an async flush could wipe newly decoded post-seek samples.
+    pub fn flush_sync(&self) {
+        let prev_paused = ASIO_PAUSED.swap(true, Ordering::AcqRel);
+        {
+            let mut guard = lock_asio_state();
+            if let Some(st) = guard.as_mut() {
+                if let Some(c) = st.pcm_cons.as_mut() {
+                    c.clear();
+                }
+                if let Some(c) = st.raw_cons.as_mut() {
+                    c.clear();
+                }
+            }
+        }
+        ASIO_PAUSED.store(prev_paused, Ordering::Release);
     }
 
     pub fn info(&self) -> &ActiveStreamInfo {

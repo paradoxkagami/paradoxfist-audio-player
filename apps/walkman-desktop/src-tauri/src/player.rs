@@ -63,12 +63,19 @@ pub struct PlaybackSnapshot {
     pub track_ended_seq: u64,
 }
 
+struct PlayRequest {
+    path: PathBuf,
+    start_ms: u64,
+    start_paused: bool,
+}
+
 enum EngineCmd {
-    Play { path: PathBuf, start_ms: u64 },
+    Play(PlayRequest),
     Pause,
     Resume,
     Stop,
     Wake,
+    Shutdown,
 }
 
 struct SharedState {
@@ -78,12 +85,15 @@ struct SharedState {
     output_cfg: Mutex<OutputConfig>,
     stop_flag: AtomicBool,
     pause_flag: AtomicBool,
+    shutdown_flag: AtomicBool,
+    worker_exited: AtomicBool,
     seek_target_ms: AtomicU64, // u64::MAX = none
 }
 
 pub struct PlayerEngine {
     tx: Sender<EngineCmd>,
     shared: Arc<SharedState>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl PlayerEngine {
@@ -111,17 +121,23 @@ impl PlayerEngine {
             output_cfg: Mutex::new(initial_out),
             stop_flag: AtomicBool::new(false),
             pause_flag: AtomicBool::new(false),
+            shutdown_flag: AtomicBool::new(false),
+            worker_exited: AtomicBool::new(false),
             seek_target_ms: AtomicU64::new(u64::MAX),
         });
 
         let (tx, rx) = mpsc::channel::<EngineCmd>();
         let worker_shared = Arc::clone(&shared);
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("walkman-audio-engine".into())
             .spawn(move || engine_loop(rx, worker_shared))
             .expect("failed to spawn audio engine thread");
 
-        Self { tx, shared }
+        Self {
+            tx,
+            shared,
+            worker: Mutex::new(Some(handle)),
+        }
     }
 
     fn detect_preferred_output() -> OutputConfig {
@@ -151,9 +167,13 @@ impl PlayerEngine {
         OutputConfig::default()
     }
 
-    pub fn play(&self, path: PathBuf, start_ms: u64) {
+    pub fn play(&self, path: PathBuf, start_ms: u64, start_paused: bool) {
         self.shared.stop_flag.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(EngineCmd::Play { path, start_ms });
+        let _ = self.tx.send(EngineCmd::Play(PlayRequest {
+            path,
+            start_ms,
+            start_paused,
+        }));
     }
 
     pub fn pause(&self) {
@@ -180,6 +200,29 @@ impl PlayerEngine {
         self.shared.stop_flag.store(true, Ordering::SeqCst);
         self.shared.pause_flag.store(false, Ordering::SeqCst);
         let _ = self.tx.send(EngineCmd::Stop);
+    }
+
+    /// Gracefully stops the audio engine thread and waits (up to `timeout`) so active
+    /// ASIO / WASAPI streams run their `Drop` cleanup before process exit.
+    pub fn shutdown(&self, timeout: Duration) {
+        self.shared.shutdown_flag.store(true, Ordering::SeqCst);
+        self.shared.stop_flag.store(true, Ordering::SeqCst);
+        self.shared.pause_flag.store(false, Ordering::SeqCst);
+        let _ = self.tx.send(EngineCmd::Shutdown);
+
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.shared.worker_exited.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.shared.worker_exited.load(Ordering::Acquire) {
+            if let Ok(mut guard) = self.worker.lock() {
+                if let Some(h) = guard.take() {
+                    let _ = h.join();
+                }
+            }
+        }
     }
 
     pub fn seek(&self, ms: u64) {
@@ -259,50 +302,66 @@ fn mark_stopped(shared: &Arc<SharedState>) {
 }
 
 fn engine_loop(rx: Receiver<EngineCmd>, shared: Arc<SharedState>) {
-    let mut pending_play: Option<(PathBuf, u64)> = None;
+    let mut pending_play: Option<PlayRequest> = None;
 
     loop {
+        if shared.shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
         let mut next_play = if let Some(p) = pending_play.take() {
             Some(p)
         } else {
             match rx.recv() {
-                Ok(EngineCmd::Play { path, start_ms }) => Some((path, start_ms)),
+                Ok(EngineCmd::Play(req)) => Some(req),
                 Ok(EngineCmd::Stop) => {
                     mark_stopped(&shared);
                     None
                 }
+                Ok(EngineCmd::Shutdown) | Err(_) => break,
                 Ok(_) => None,
-                Err(_) => break,
             }
         };
 
-        // Drain queued Play/Stop commands in exact FIFO order so a Stop after Play is NEVER dropped
+        // Drain queued Play/Stop/Shutdown commands in exact FIFO order so a Stop after Play is NEVER dropped
+        let mut exiting = false;
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                EngineCmd::Play { path, start_ms } => {
-                    next_play = Some((path, start_ms));
+                EngineCmd::Play(req) => {
+                    next_play = Some(req);
                 }
                 EngineCmd::Stop => {
                     next_play = None;
                     mark_stopped(&shared);
                 }
+                EngineCmd::Shutdown => {
+                    next_play = None;
+                    exiting = true;
+                    break;
+                }
                 _ => {}
             }
         }
+        if exiting || shared.shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
 
-        let Some((target, start_ms)) = next_play else {
+        let Some(req) = next_play else {
             continue;
         };
 
         shared.stop_flag.store(false, Ordering::SeqCst);
-        shared.pause_flag.store(false, Ordering::SeqCst);
+        shared.pause_flag.store(req.start_paused, Ordering::SeqCst);
         shared.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
 
-        let result = if DsdReader::is_dsd_path(&target) {
-            play_dsd_track(&target, start_ms, &shared, &rx, &mut pending_play)
+        let result = if DsdReader::is_dsd_path(&req.path) {
+            play_dsd_track(&req, &shared, &rx, &mut pending_play)
         } else {
-            play_pcm_track(&target, start_ms, &shared, &rx, &mut pending_play)
+            play_pcm_track(&req, &shared, &rx, &mut pending_play)
         };
+
+        if shared.shutdown_flag.load(Ordering::Acquire) {
+            break;
+        }
 
         match result {
             Ok(natural_eof) => {
@@ -331,9 +390,16 @@ fn engine_loop(rx: Receiver<EngineCmd>, shared: Arc<SharedState>) {
             }
         }
     }
+    shared.worker_exited.store(true, Ordering::Release);
 }
 
-fn prepare_track_snapshot(path: &PathBuf, start_ms: u64, shared: &Arc<SharedState>, duration_ms: u64) {
+fn prepare_track_snapshot(
+    path: &PathBuf,
+    start_ms: u64,
+    start_paused: bool,
+    shared: &Arc<SharedState>,
+    duration_ms: u64,
+) {
     let meta = std::fs::metadata(path).ok();
     let fsize = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
     let mut rec = parse_track_metadata(path, 0, fsize).unwrap_or_else(|| TrackRecord {
@@ -367,7 +433,11 @@ fn prepare_track_snapshot(path: &PathBuf, start_ms: u64, shared: &Arc<SharedStat
         *c = cover;
     }
     if let Ok(mut s) = shared.snapshot.lock() {
-        s.state = PlayState::Playing;
+        s.state = if start_paused {
+            PlayState::Paused
+        } else {
+            PlayState::Playing
+        };
         s.track = Some(rec);
         s.cover_rev = s.cover_rev.wrapping_add(1);
         s.position_ms = clamp_pos(start_ms, duration_ms);
@@ -380,16 +450,26 @@ fn prepare_track_snapshot(path: &PathBuf, start_ms: u64, shared: &Arc<SharedStat
 
 fn drain_stop_or_play_cmds(
     rx: &Receiver<EngineCmd>,
-    pending_play: &mut Option<(PathBuf, u64)>,
+    pending_play: &mut Option<PlayRequest>,
+    shared: &Arc<SharedState>,
 ) -> bool {
+    if shared.shutdown_flag.load(Ordering::Acquire) {
+        *pending_play = None;
+        return true;
+    }
     let mut should_break = false;
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
-            EngineCmd::Play { path, start_ms } => {
-                *pending_play = Some((path, start_ms));
+            EngineCmd::Play(req) => {
+                *pending_play = Some(req);
                 should_break = true;
             }
             EngineCmd::Stop => {
+                *pending_play = None;
+                should_break = true;
+            }
+            EngineCmd::Shutdown => {
+                shared.shutdown_flag.store(true, Ordering::SeqCst);
                 *pending_play = None;
                 should_break = true;
             }
@@ -459,15 +539,16 @@ fn build_dsd_pcm_signal_path(
 }
 
 fn play_pcm_track(
-    path: &PathBuf,
-    start_ms: u64,
+    req: &PlayRequest,
     shared: &Arc<SharedState>,
     rx: &Receiver<EngineCmd>,
-    pending_play: &mut Option<(PathBuf, u64)>,
+    pending_play: &mut Option<PlayRequest>,
 ) -> Result<bool, String> {
+    let path = &req.path;
+    let start_ms = req.start_ms;
     let mut decoder = PcmDecoder::open(path).map_err(|e| format!("Decode open failed: {}", e))?;
     let info = decoder.info().clone();
-    prepare_track_snapshot(path, start_ms, shared, info.duration_ms);
+    prepare_track_snapshot(path, start_ms, req.start_paused, shared, info.duration_ms);
     if start_ms > 0 {
         let _ = decoder.seek_ms(start_ms);
     }
@@ -492,6 +573,9 @@ fn play_pcm_track(
                 None,
             )
             .map_err(|e| e.to_string())?;
+            if req.start_paused {
+                asio.set_paused(true);
+            }
             let stream_info = asio.info().clone();
             if let Ok(mut s) = shared.snapshot.lock() {
                 s.active_stream = Some(stream_info.clone());
@@ -510,7 +594,7 @@ fn play_pcm_track(
             let mut eof = false;
 
             while !shared.stop_flag.load(Ordering::Acquire) {
-                if drain_stop_or_play_cmds(rx, pending_play) {
+                if drain_stop_or_play_cmds(rx, pending_play, shared) {
                     break;
                 }
                 let latest_dsp = *shared.dsp_settings.lock().unwrap();
@@ -530,7 +614,7 @@ fn play_pcm_track(
                 if seek != u64::MAX {
                     let _ = decoder.seek_ms(seek);
                     dsp.reset();
-                    asio.request_flush();
+                    asio.flush_sync();
                     base_ms = seek;
                     frames_played = 0;
                     if let Ok(mut s) = shared.snapshot.lock() {
@@ -542,14 +626,14 @@ fn play_pcm_track(
                     while shared.pause_flag.load(Ordering::Acquire)
                         && !shared.stop_flag.load(Ordering::Acquire)
                     {
-                        if drain_stop_or_play_cmds(rx, pending_play) {
+                        if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
                         let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                         if seek_p != u64::MAX {
                             let _ = decoder.seek_ms(seek_p);
                             dsp.reset();
-                            asio.request_flush();
+                            asio.flush_sync();
                             base_ms = seek_p;
                             frames_played = 0;
                             if let Ok(mut s) = shared.snapshot.lock() {
@@ -636,7 +720,9 @@ fn play_pcm_track(
             &stream_info,
         );
     }
-    stream.start().map_err(|e| e.to_string())?;
+    if !req.start_paused {
+        stream.start().map_err(|e| e.to_string())?;
+    }
 
     let mut decoded = Vec::with_capacity(8192);
     let mut pending_f32: Vec<f32> = Vec::with_capacity(32768);
@@ -645,7 +731,7 @@ fn play_pcm_track(
     let mut eof = false;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
-        if drain_stop_or_play_cmds(rx, pending_play) {
+        if drain_stop_or_play_cmds(rx, pending_play, shared) {
             break;
         }
         let latest_dsp = *shared.dsp_settings.lock().unwrap();
@@ -678,8 +764,20 @@ fn play_pcm_track(
             while shared.pause_flag.load(Ordering::Acquire)
                 && !shared.stop_flag.load(Ordering::Acquire)
             {
-                if drain_stop_or_play_cmds(rx, pending_play) {
+                if drain_stop_or_play_cmds(rx, pending_play, shared) {
                     break;
+                }
+                let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+                if seek_p != u64::MAX {
+                    let _ = decoder.seek_ms(seek_p);
+                    dsp.reset();
+                    resampler.reset();
+                    pending_f32.clear();
+                    base_ms = seek_p;
+                    frames_played = 0;
+                    if let Ok(mut s) = shared.snapshot.lock() {
+                        s.position_ms = clamp_pos(seek_p, info.duration_ms);
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -746,15 +844,16 @@ fn play_pcm_track(
 }
 
 fn play_dsd_track(
-    path: &PathBuf,
-    start_ms: u64,
+    req: &PlayRequest,
     shared: &Arc<SharedState>,
     rx: &Receiver<EngineCmd>,
-    pending_play: &mut Option<(PathBuf, u64)>,
+    pending_play: &mut Option<PlayRequest>,
 ) -> Result<bool, String> {
+    let path = &req.path;
+    let start_ms = req.start_ms;
     let mut reader = DsdReader::open(path).map_err(|e| format!("DSD open failed: {}", e))?;
     let info = reader.info();
-    prepare_track_snapshot(path, start_ms, shared, info.duration_ms);
+    prepare_track_snapshot(path, start_ms, req.start_paused, shared, info.duration_ms);
     if start_ms > 0 {
         let _ = reader.seek_ms(start_ms);
     }
@@ -779,6 +878,9 @@ fn play_dsd_track(
                 Some(cons),
             ) {
                 Ok(asio) => {
+                    if req.start_paused {
+                        asio.set_paused(true);
+                    }
                     let stream_info = asio.info().clone();
                     if let Ok(mut s) = shared.snapshot.lock() {
                         s.active_stream = Some(stream_info.clone());
@@ -795,13 +897,13 @@ fn play_dsd_track(
                     let mut eof = false;
 
                     while !shared.stop_flag.load(Ordering::Acquire) {
-                        if drain_stop_or_play_cmds(rx, pending_play) {
+                        if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
                         let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                         if seek != u64::MAX {
                             let _ = reader.seek_ms(seek);
-                            asio.request_flush();
+                            asio.flush_sync();
                             base_ms = seek;
                             bytes_per_ch_played = 0;
                             if let Ok(mut s) = shared.snapshot.lock() {
@@ -813,8 +915,18 @@ fn play_dsd_track(
                             while shared.pause_flag.load(Ordering::Acquire)
                                 && !shared.stop_flag.load(Ordering::Acquire)
                             {
-                                if drain_stop_or_play_cmds(rx, pending_play) {
+                                if drain_stop_or_play_cmds(rx, pending_play, shared) {
                                     break;
+                                }
+                                let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+                                if seek_p != u64::MAX {
+                                    let _ = reader.seek_ms(seek_p);
+                                    asio.flush_sync();
+                                    base_ms = seek_p;
+                                    bytes_per_ch_played = 0;
+                                    if let Ok(mut s) = shared.snapshot.lock() {
+                                        s.position_ms = clamp_pos(seek_p, info.duration_ms);
+                                    }
                                 }
                                 thread::sleep(Duration::from_millis(20));
                             }
@@ -902,7 +1014,9 @@ fn play_dsd_track(
                         codec_label, dsd_mhz, stream_info.format_label
                     );
                 }
-                stream.start().map_err(|e| e.to_string())?;
+                if !req.start_paused {
+                    stream.start().map_err(|e| e.to_string())?;
+                }
                 let mut dop_buf = Vec::with_capacity(32768);
                 let mut pending = Vec::with_capacity(65536);
                 let mut frames_played = 0u64;
@@ -910,7 +1024,7 @@ fn play_dsd_track(
                 let mut eof = false;
 
                 while !shared.stop_flag.load(Ordering::Acquire) {
-                    if drain_stop_or_play_cmds(rx, pending_play) {
+                    if drain_stop_or_play_cmds(rx, pending_play, shared) {
                         break;
                     }
                     let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
@@ -928,8 +1042,18 @@ fn play_dsd_track(
                         while shared.pause_flag.load(Ordering::Acquire)
                             && !shared.stop_flag.load(Ordering::Acquire)
                         {
-                            if drain_stop_or_play_cmds(rx, pending_play) {
+                            if drain_stop_or_play_cmds(rx, pending_play, shared) {
                                 break;
+                            }
+                            let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+                            if seek_p != u64::MAX {
+                                let _ = reader.seek_ms(seek_p);
+                                pending.clear();
+                                base_ms = seek_p;
+                                frames_played = 0;
+                                if let Ok(mut s) = shared.snapshot.lock() {
+                                    s.position_ms = clamp_pos(seek_p, info.duration_ms);
+                                }
                             }
                             thread::sleep(Duration::from_millis(20));
                         }
@@ -1028,7 +1152,9 @@ fn play_dsd_track(
             fallback_summary.as_deref(),
         );
     }
-    stream.start().map_err(|e| e.to_string())?;
+    if !req.start_paused {
+        stream.start().map_err(|e| e.to_string())?;
+    }
 
     let mut left = Vec::with_capacity(8192);
     let mut right = Vec::with_capacity(8192);
@@ -1039,7 +1165,7 @@ fn play_dsd_track(
     let mut eof = false;
 
     while !shared.stop_flag.load(Ordering::Acquire) {
-        if drain_stop_or_play_cmds(rx, pending_play) {
+        if drain_stop_or_play_cmds(rx, pending_play, shared) {
             break;
         }
         let latest_dsp = *shared.dsp_settings.lock().unwrap();
@@ -1074,8 +1200,21 @@ fn play_dsd_track(
             while shared.pause_flag.load(Ordering::Acquire)
                 && !shared.stop_flag.load(Ordering::Acquire)
             {
-                if drain_stop_or_play_cmds(rx, pending_play) {
+                if drain_stop_or_play_cmds(rx, pending_play, shared) {
                     break;
+                }
+                let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+                if seek_p != u64::MAX {
+                    let _ = reader.seek_ms(seek_p);
+                    decimator.reset();
+                    dsp.reset();
+                    resampler.reset();
+                    pending_f32.clear();
+                    base_ms = seek_p;
+                    frames_played = 0;
+                    if let Ok(mut s) = shared.snapshot.lock() {
+                        s.position_ms = clamp_pos(seek_p, info.duration_ms);
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1106,6 +1245,13 @@ fn play_dsd_track(
             pcm_chunk.clear();
             decimator.convert(&left, &right, &mut pcm_chunk);
             let (pl, pr) = dsp.process_f32(&mut pcm_chunk);
+            // When direct_source bypasses DspChain's final limiter, clamp FIR Gibbs overshoot
+            // before handing f32 audio to WASAPI Shared / resampler.
+            if dsp.settings().direct_source {
+                for s in pcm_chunk.iter_mut() {
+                    *s = s.clamp(-1.0, 1.0);
+                }
+            }
             if pl > peak_l {
                 peak_l = pl;
             }

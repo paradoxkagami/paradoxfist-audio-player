@@ -111,6 +111,9 @@ impl DsdToPcm {
 
     /// Converts MSB-first planar DSD bytes (`left_bytes`, `right_bytes` of equal length)
     /// into interleaved stereo f32 PCM appended to `out_pcm`.
+    ///
+    /// Output is unclipped floating point (to preserve headroom for downstream DSP);
+    /// callers bypassing `DspChain`'s limiter (e.g. `direct_source`) must clamp to `[-1.0, 1.0]`.
     pub fn convert(&mut self, left_bytes: &[u8], right_bytes: &[u8], out_pcm: &mut Vec<f32>) {
         let n = left_bytes.len().min(right_bytes.len());
         let step = self.bytes_per_out_sample;
