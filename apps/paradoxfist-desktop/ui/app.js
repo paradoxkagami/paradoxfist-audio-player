@@ -327,18 +327,13 @@ function syncEqSlidersUI() {
 }
 
 async function pushDspSettings() {
+  syncDspControlsUI();
   try {
     await invoke("set_dsp_settings", { settings: dspState });
-    if (initSnap && initSnap.dsp) {
-    dspState = {
-      ...dspState,
-      ...initSnap.dsp,
-      eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
-    };
-  }
-  syncDspControlsUI();
   } catch (e) {
-    console.error(e);
+    console.error("set_dsp_settings failed:", e);
+    const toast = document.getElementById("error-toast");
+    if (toast) toast.textContent = String(e);
   }
 }
 
