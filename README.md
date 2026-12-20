@@ -12,7 +12,7 @@
 
 - **位精确输出**：WASAPI Exclusive（32/24/16-bit PCM + TPDF 抖动 + DoP 硬解）、WASAPI Shared（`rubato` FFT 抗混叠重采样）、纯 Rust COM **ASIO**（PCM / DoP / Native DSD64–DSD512）。
 - **全格式解码**：FLAC / WAV / ALAC / AIFF / MP3 / AAC / OGG / Opus，以及原生 `.dsf` / `.dff` 与 ID3v2 中文标签解析。
-- **模拟黑胶 & 10 段 EQ**：4 模式浮点模拟黑胶引擎（44.1–384 kHz，`f64` TDF-II）、10 段参量均衡器（31 Hz–16 kHz，±10 dB + 级联自动防削波）与时钟家族对齐的 DSD→PCM 滤波。
+- **模拟黑胶 & 10 段 EQ**：4 模式 × 3 档浓度（原厂参考 / 温润增强 / 浓郁黑胶）浮点模拟黑胶引擎（44.1–384 kHz，`f64` TDF-II）、10 段参量均衡器（31 Hz–16 kHz，±10 dB + 级联自动防削波）；播放 DSD 开启音效时自动无缝切换 DSD→PCM 软解。
 - **桌面体验**：6 款原创多材质高精度 Canvas 磁带（按音质自动匹配 / 手动切换，60fps 旋转齿盘与动态余量卷径）、`F11` 全屏等比缩放、系统托盘后台播放（安全释放 DAC 驱动）与免安装绿色便携模式（`portable.flag` + `data/library.db`）。
 
 ## 快速使用

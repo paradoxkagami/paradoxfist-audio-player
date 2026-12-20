@@ -479,13 +479,22 @@ fn drain_stop_or_play_cmds(
     should_break
 }
 
+#[inline]
+fn dsp_requires_pcm(dsp: DspSettings) -> bool {
+    !dsp.direct_source && (dsp.vinyl_enabled || dsp.eq.enabled)
+}
+
 fn format_dsp_chain_label(dsp: DspSettings) -> String {
     if dsp.direct_source {
         return "Direct Source".to_string();
     }
     let mut parts = Vec::new();
     if dsp.vinyl_enabled {
-        parts.push(format!("AnalogVinyl({:?})", dsp.vinyl_mode));
+        parts.push(format!(
+            "AnalogVinyl({:?} · {})",
+            dsp.vinyl_mode,
+            dsp.vinyl_intensity.short_label()
+        ));
     }
     if dsp.eq.enabled {
         parts.push("10-Band EQ".into());
@@ -859,12 +868,20 @@ fn play_dsd_track(
     }
 
     let out_cfg = shared.output_cfg.lock().unwrap().clone();
+    let init_dsp = *shared.dsp_settings.lock().unwrap();
     let dsd_mhz = info.dsd_sample_rate as f64 / 1_000_000.0;
     let codec_label = if info.is_dsf { "DSF" } else { "DFF" };
     let mut fallback_notes: Vec<String> = Vec::new();
 
-    // Mode 1: ASIO Native DSD
-    if out_cfg.backend == OutputBackend::Asio && out_cfg.dsd_mode == DsdOutputMode::NativeAsio {
+    let want_native_asio =
+        out_cfg.backend == OutputBackend::Asio && out_cfg.dsd_mode == DsdOutputMode::NativeAsio;
+    let want_dop =
+        out_cfg.dsd_mode == DsdOutputMode::DoP && out_cfg.backend != OutputBackend::WasapiShared;
+    let want_bitperfect_dsd = want_native_asio || want_dop;
+    let switched_for_dsp = want_bitperfect_dsd && dsp_requires_pcm(init_dsp);
+
+    // Mode 1: ASIO Native DSD (bypassed automatically when Vinyl / EQ DSP is enabled)
+    if want_native_asio && !switched_for_dsp {
         if let Some(clsid) = out_cfg.device_id.as_deref() {
             let rb = HeapRb::<u8>::new(512 * 1024);
             let (mut prod, cons) = rb.split();
@@ -884,6 +901,7 @@ fn play_dsd_track(
                     let stream_info = asio.info().clone();
                     if let Ok(mut s) = shared.snapshot.lock() {
                         s.active_stream = Some(stream_info.clone());
+                        s.last_error = None;
                         s.signal_path = format!(
                             "{} {:.2}MHz 1-bit  →  Bit-Perfect  →  {}",
                             codec_label, dsd_mhz, stream_info.format_label
@@ -900,6 +918,21 @@ fn play_dsd_track(
                         if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
+                        let cur_dsp = *shared.dsp_settings.lock().unwrap();
+                        if dsp_requires_pcm(cur_dsp) {
+                            let cur_pos = clamp_pos(
+                                base_ms
+                                    + (bytes_per_ch_played * 8 * 1000)
+                                        / info.dsd_sample_rate.max(1) as u64,
+                                info.duration_ms,
+                            );
+                            *pending_play = Some(PlayRequest {
+                                path: path.clone(),
+                                start_ms: cur_pos,
+                                start_paused: shared.pause_flag.load(Ordering::Acquire),
+                            });
+                            break;
+                        }
                         let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                         if seek != u64::MAX {
                             let _ = reader.seek_ms(seek);
@@ -912,10 +945,26 @@ fn play_dsd_track(
                         }
                         if shared.pause_flag.load(Ordering::Acquire) {
                             asio.set_paused(true);
+                            let mut dsp_switch = false;
                             while shared.pause_flag.load(Ordering::Acquire)
                                 && !shared.stop_flag.load(Ordering::Acquire)
                             {
                                 if drain_stop_or_play_cmds(rx, pending_play, shared) {
+                                    break;
+                                }
+                                if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                                    let cur_pos = clamp_pos(
+                                        base_ms
+                                            + (bytes_per_ch_played * 8 * 1000)
+                                                / info.dsd_sample_rate.max(1) as u64,
+                                        info.duration_ms,
+                                    );
+                                    *pending_play = Some(PlayRequest {
+                                        path: path.clone(),
+                                        start_ms: cur_pos,
+                                        start_paused: true,
+                                    });
+                                    dsp_switch = true;
                                     break;
                                 }
                                 let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
@@ -929,6 +978,9 @@ fn play_dsd_track(
                                     }
                                 }
                                 thread::sleep(Duration::from_millis(20));
+                            }
+                            if dsp_switch || pending_play.is_some() {
+                                break;
                             }
                             asio.set_paused(false);
                             continue;
@@ -992,10 +1044,8 @@ fn play_dsd_track(
         }
     }
 
-    // Mode 2: WASAPI Exclusive DoP
-    let try_dop = out_cfg.dsd_mode == DsdOutputMode::DoP
-        && out_cfg.backend != OutputBackend::WasapiShared;
-    if try_dop {
+    // Mode 2: WASAPI Exclusive DoP (bypassed automatically when Vinyl / EQ DSP is enabled)
+    if want_dop && !switched_for_dsp {
         match WasapiStream::open(
             out_cfg.device_id.as_deref(),
             info.dop_sample_rate,
@@ -1008,6 +1058,8 @@ fn play_dsd_track(
                     s.active_stream = Some(stream_info.clone());
                     if !fallback_notes.is_empty() {
                         s.last_error = Some(fallback_notes.join("; "));
+                    } else {
+                        s.last_error = None;
                     }
                     s.signal_path = format!(
                         "{} {:.2}MHz 1-bit  →  DoP Bit-Perfect  →  {}",
@@ -1027,6 +1079,20 @@ fn play_dsd_track(
                     if drain_stop_or_play_cmds(rx, pending_play, shared) {
                         break;
                     }
+                    let cur_dsp = *shared.dsp_settings.lock().unwrap();
+                    if dsp_requires_pcm(cur_dsp) {
+                        let cur_pos = clamp_pos(
+                            base_ms
+                                + (frames_played * 1000) / info.dop_sample_rate.max(1) as u64,
+                            info.duration_ms,
+                        );
+                        *pending_play = Some(PlayRequest {
+                            path: path.clone(),
+                            start_ms: cur_pos,
+                            start_paused: shared.pause_flag.load(Ordering::Acquire),
+                        });
+                        break;
+                    }
                     let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                     if seek != u64::MAX {
                         let _ = reader.seek_ms(seek);
@@ -1039,10 +1105,26 @@ fn play_dsd_track(
                     }
                     if shared.pause_flag.load(Ordering::Acquire) {
                         stream.stop();
+                        let mut dsp_switch = false;
                         while shared.pause_flag.load(Ordering::Acquire)
                             && !shared.stop_flag.load(Ordering::Acquire)
                         {
                             if drain_stop_or_play_cmds(rx, pending_play, shared) {
+                                break;
+                            }
+                            if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                                let cur_pos = clamp_pos(
+                                    base_ms
+                                        + (frames_played * 1000)
+                                            / info.dop_sample_rate.max(1) as u64,
+                                    info.duration_ms,
+                                );
+                                *pending_play = Some(PlayRequest {
+                                    path: path.clone(),
+                                    start_ms: cur_pos,
+                                    start_paused: true,
+                                });
+                                dsp_switch = true;
                                 break;
                             }
                             let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
@@ -1056,6 +1138,9 @@ fn play_dsd_track(
                                 }
                             }
                             thread::sleep(Duration::from_millis(20));
+                        }
+                        if dsp_switch || pending_play.is_some() {
+                            break;
                         }
                         if !shared.stop_flag.load(Ordering::Acquire) && pending_play.is_none() {
                             let _ = stream.start();
@@ -1116,40 +1201,235 @@ fn play_dsd_track(
         }
     }
 
-    // Mode 3: Software DSD->PCM FIR Decimation (clock-family matched + RealVinyl & 10-band EQ!)
+    // Mode 3: Software DSD->PCM FIR Decimation (clock-family matched + Analog Vinyl & 10-band EQ!)
     let target_pcm_rate = DsdToPcm::recommended_pcm_rate(info.dsd_sample_rate);
     let mut decimator = DsdToPcm::new(info.dsd_sample_rate, target_pcm_rate);
     let mut dsp = DspChain::new(target_pcm_rate);
-    let init_dsp = *shared.dsp_settings.lock().unwrap();
     dsp.apply_settings(init_dsp);
 
+    let dsp_auto_note = if switched_for_dsp {
+        Some("DSP 自动切 PCM".to_string())
+    } else {
+        None
+    };
+
+    // Mode 3a: ASIO PCM output when user chose ASIO backend (so USB ASIO DAC gets DSD->PCM + Vinyl!)
+    if out_cfg.backend == OutputBackend::Asio {
+        if let Some(clsid) = out_cfg.device_id.as_deref() {
+            let rb = HeapRb::<f32>::new((target_pcm_rate as usize / 2).max(16384) * 2);
+            let (mut prod, cons) = rb.split();
+            match AsioStream::open(
+                clsid,
+                &out_cfg.device_name,
+                target_pcm_rate,
+                false,
+                false,
+                Some(cons),
+                None,
+            ) {
+                Ok(asio) => {
+                    if req.start_paused {
+                        asio.set_paused(true);
+                    }
+                    let stream_info = asio.info().clone();
+                    let note_text = match (&fallback_notes[..], &dsp_auto_note) {
+                        ([], Some(d)) => Some(d.clone()),
+                        (f, Some(d)) => Some(format!("{}; {}", f.join("; "), d)),
+                        ([], None) => None,
+                        (f, None) => Some(f.join("; ")),
+                    };
+                    if let Ok(mut s) = shared.snapshot.lock() {
+                        s.active_stream = Some(stream_info.clone());
+                        s.last_error = if fallback_notes.is_empty() {
+                            None
+                        } else {
+                            Some(fallback_notes.join("; "))
+                        };
+                        s.signal_path = build_dsd_pcm_signal_path(
+                            codec_label,
+                            dsd_mhz,
+                            target_pcm_rate,
+                            init_dsp,
+                            &stream_info,
+                            note_text.as_deref(),
+                        );
+                    }
+                    let mut left = Vec::with_capacity(8192);
+                    let mut right = Vec::with_capacity(8192);
+                    let mut pcm_chunk = Vec::with_capacity(8192);
+                    let mut frames_played = 0u64;
+                    let mut base_ms = start_ms;
+                    let mut eof = false;
+
+                    while !shared.stop_flag.load(Ordering::Acquire) {
+                        if drain_stop_or_play_cmds(rx, pending_play, shared) {
+                            break;
+                        }
+                        let latest_dsp = *shared.dsp_settings.lock().unwrap();
+                        if latest_dsp != dsp.settings() {
+                            if switched_for_dsp && !dsp_requires_pcm(latest_dsp) {
+                                let cur_pos = clamp_pos(
+                                    base_ms
+                                        + (frames_played * 1000) / target_pcm_rate.max(1) as u64,
+                                    info.duration_ms,
+                                );
+                                *pending_play = Some(PlayRequest {
+                                    path: path.clone(),
+                                    start_ms: cur_pos,
+                                    start_paused: shared.pause_flag.load(Ordering::Acquire),
+                                });
+                                break;
+                            }
+                            dsp.apply_settings(latest_dsp);
+                            if let Ok(mut s) = shared.snapshot.lock() {
+                                s.signal_path = build_dsd_pcm_signal_path(
+                                    codec_label,
+                                    dsd_mhz,
+                                    target_pcm_rate,
+                                    latest_dsp,
+                                    &stream_info,
+                                    note_text.as_deref(),
+                                );
+                            }
+                        }
+                        let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+                        if seek != u64::MAX {
+                            let _ = reader.seek_ms(seek);
+                            decimator.reset();
+                            dsp.reset();
+                            asio.flush_sync();
+                            base_ms = seek;
+                            frames_played = 0;
+                            if let Ok(mut s) = shared.snapshot.lock() {
+                                s.position_ms = clamp_pos(seek, info.duration_ms);
+                            }
+                        }
+                        if shared.pause_flag.load(Ordering::Acquire) {
+                            asio.set_paused(true);
+                            while shared.pause_flag.load(Ordering::Acquire)
+                                && !shared.stop_flag.load(Ordering::Acquire)
+                            {
+                                if drain_stop_or_play_cmds(rx, pending_play, shared) {
+                                    break;
+                                }
+                                let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
+                                if seek_p != u64::MAX {
+                                    let _ = reader.seek_ms(seek_p);
+                                    decimator.reset();
+                                    dsp.reset();
+                                    asio.flush_sync();
+                                    base_ms = seek_p;
+                                    frames_played = 0;
+                                    if let Ok(mut s) = shared.snapshot.lock() {
+                                        s.position_ms = clamp_pos(seek_p, info.duration_ms);
+                                    }
+                                }
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            if pending_play.is_some() {
+                                break;
+                            }
+                            asio.set_paused(false);
+                            continue;
+                        }
+                        let n = reader
+                            .read_planar_msb(&mut left, &mut right, 4096)
+                            .map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            eof = true;
+                            break;
+                        }
+                        pcm_chunk.clear();
+                        decimator.convert(&left, &right, &mut pcm_chunk);
+                        let (pl, pr) = dsp.process_f32(&mut pcm_chunk);
+                        if dsp.settings().direct_source {
+                            for s in pcm_chunk.iter_mut() {
+                                *s = s.clamp(-1.0, 1.0);
+                            }
+                        }
+                        let mut off = 0;
+                        while off < pcm_chunk.len() && !shared.stop_flag.load(Ordering::Acquire) {
+                            if shared.pause_flag.load(Ordering::Acquire)
+                                || shared.seek_target_ms.load(Ordering::Acquire) != u64::MAX
+                            {
+                                break;
+                            }
+                            let p = prod.push_slice(&pcm_chunk[off..]);
+                            off += p;
+                            if p == 0 {
+                                thread::sleep(Duration::from_millis(4));
+                            }
+                        }
+                        frames_played += (off / 2) as u64;
+                        let pos_ms =
+                            base_ms + (frames_played * 1000) / target_pcm_rate.max(1) as u64;
+                        if let Ok(mut s) = shared.snapshot.lock() {
+                            s.position_ms = clamp_pos(pos_ms, info.duration_ms);
+                            s.peak_l = pl;
+                            s.peak_r = pr;
+                        }
+                    }
+                    if eof {
+                        let mut waited = 0;
+                        while !prod.is_empty()
+                            && waited < 600
+                            && !shared.stop_flag.load(Ordering::Acquire)
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                            waited += 10;
+                        }
+                    }
+                    drop(asio);
+                    return Ok(eof);
+                }
+                Err(e) => {
+                    let note = format!("ASIO PCM 回退 WASAPI ({})", e);
+                    log::warn!("{}", note);
+                    fallback_notes.push(note);
+                }
+            }
+        }
+    }
+
+    // Mode 3b: WASAPI PCM output (avoid passing ASIO CLSID to WASAPI device selector)
+    let wasapi_dev_id = if out_cfg.backend == OutputBackend::Asio {
+        None
+    } else {
+        out_cfg.device_id.as_deref()
+    };
     let want_excl = out_cfg.backend == OutputBackend::WasapiExclusive;
     let mut stream = WasapiStream::open(
-        out_cfg.device_id.as_deref(),
+        wasapi_dev_id,
         target_pcm_rate,
         want_excl,
         false,
     )
-    .or_else(|_| WasapiStream::open(out_cfg.device_id.as_deref(), target_pcm_rate, false, false))
+    .or_else(|_| WasapiStream::open(wasapi_dev_id, target_pcm_rate, false, false))
     .map_err(|e| e.to_string())?;
     let out_rate = stream.output_rate();
     let stream_info = stream.info().clone();
     let mut resampler = StereoResampler::new(target_pcm_rate, out_rate);
-    let fallback_summary = if fallback_notes.is_empty() {
+    let error_summary = if fallback_notes.is_empty() {
         None
     } else {
         Some(fallback_notes.join("; "))
     };
+    let path_note = match (&error_summary, &dsp_auto_note) {
+        (None, Some(d)) => Some(d.clone()),
+        (Some(f), Some(d)) => Some(format!("{}; {}", f, d)),
+        (Some(f), None) => Some(f.clone()),
+        (None, None) => None,
+    };
     if let Ok(mut s) = shared.snapshot.lock() {
         s.active_stream = Some(stream_info.clone());
-        s.last_error = fallback_summary.clone();
+        s.last_error = error_summary.clone();
         s.signal_path = build_dsd_pcm_signal_path(
             codec_label,
             dsd_mhz,
             target_pcm_rate,
             init_dsp,
             &stream_info,
-            fallback_summary.as_deref(),
+            path_note.as_deref(),
         );
     }
     if !req.start_paused {
@@ -1170,6 +1450,18 @@ fn play_dsd_track(
         }
         let latest_dsp = *shared.dsp_settings.lock().unwrap();
         if latest_dsp != dsp.settings() {
+            if switched_for_dsp && !dsp_requires_pcm(latest_dsp) {
+                let cur_pos = clamp_pos(
+                    base_ms + (frames_played * 1000) / out_rate.max(1) as u64,
+                    info.duration_ms,
+                );
+                *pending_play = Some(PlayRequest {
+                    path: path.clone(),
+                    start_ms: cur_pos,
+                    start_paused: shared.pause_flag.load(Ordering::Acquire),
+                });
+                break;
+            }
             dsp.apply_settings(latest_dsp);
             if let Ok(mut s) = shared.snapshot.lock() {
                 s.signal_path = build_dsd_pcm_signal_path(
@@ -1178,7 +1470,7 @@ fn play_dsd_track(
                     target_pcm_rate,
                     latest_dsp,
                     &stream_info,
-                    fallback_summary.as_deref(),
+                    path_note.as_deref(),
                 );
             }
         }

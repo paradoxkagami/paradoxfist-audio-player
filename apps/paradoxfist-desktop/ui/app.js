@@ -20,10 +20,17 @@ let shuffleOn = false;
 let repeatOn = true;
 let devicesCache = [];
 
+const VINYL_INTENSITY_LABEL = {
+  Reference: "原厂",
+  Warm: "温润",
+  Classic: "浓郁",
+};
+
 let dspState = {
   direct_source: false,
   vinyl_enabled: false,
   vinyl_mode: "Standard",
+  vinyl_intensity: "Warm",
   eq: {
     enabled: false,
     gains_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -322,7 +329,14 @@ function syncEqSlidersUI() {
 async function pushDspSettings() {
   try {
     await invoke("set_dsp_settings", { settings: dspState });
-    syncDspControlsUI();
+    if (initSnap && initSnap.dsp) {
+    dspState = {
+      ...dspState,
+      ...initSnap.dsp,
+      eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
+    };
+  }
+  syncDspControlsUI();
   } catch (e) {
     console.error(e);
   }
@@ -338,6 +352,10 @@ function syncDspControlsUI() {
     btn.classList.toggle("active", btn.dataset.mode === dspState.vinyl_mode);
   });
 
+  document.querySelectorAll("#vinyl-intensity .intensity-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.intensity === dspState.vinyl_intensity);
+  });
+
   const qDirect = document.getElementById("quick-direct");
   qDirect.classList.toggle("on", dspState.direct_source);
   qDirect.textContent = dspState.direct_source ? "源码直通 ON" : "源码直通 OFF";
@@ -345,7 +363,10 @@ function syncDspControlsUI() {
   const qVinyl = document.getElementById("quick-vinyl");
   const vinylActive = dspState.vinyl_enabled && !dspState.direct_source;
   qVinyl.classList.toggle("on", vinylActive);
-  qVinyl.textContent = vinylActive ? `黑胶 · ${dspState.vinyl_mode}` : "黑胶引擎 OFF";
+  const intLbl = VINYL_INTENSITY_LABEL[dspState.vinyl_intensity] || dspState.vinyl_intensity;
+  qVinyl.textContent = vinylActive
+    ? `黑胶 · ${dspState.vinyl_mode} (${intLbl})`
+    : "黑胶引擎 OFF";
 
   const qEq = document.getElementById("quick-eq");
   const eqActive = dspState.eq.enabled && !dspState.direct_source;
@@ -1246,6 +1267,14 @@ async function bootstrap() {
       pushDspSettings();
     });
   });
+  document.querySelectorAll("#vinyl-intensity .intensity-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      dspState.vinyl_intensity = btn.dataset.intensity;
+      dspState.vinyl_enabled = true;
+      dspState.direct_source = false;
+      pushDspSettings();
+    });
+  });
   document.getElementById("chk-eq").addEventListener("change", (e) => {
     dspState.eq.enabled = e.target.checked;
     if (e.target.checked) dspState.direct_source = false;
@@ -1348,6 +1377,13 @@ async function bootstrap() {
     document.getElementById("sel-backend").value = initSnap.output_cfg.backend;
     document.getElementById("sel-dsd-mode").value = initSnap.output_cfg.dsd_mode;
     renderDeviceSelect(initSnap.output_cfg.device_id);
+  }
+  if (initSnap && initSnap.dsp) {
+    dspState = {
+      ...dspState,
+      ...initSnap.dsp,
+      eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
+    };
   }
   syncDspControlsUI();
   await loadTracks();

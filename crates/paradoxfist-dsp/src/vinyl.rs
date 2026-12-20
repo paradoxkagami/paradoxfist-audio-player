@@ -18,6 +18,27 @@ pub enum VinylMode {
     SurfaceNoise = 4,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VinylIntensity {
+    /// Original studio reference tuning (bit-exact subtle profile).
+    Reference,
+    /// Warm desktop-audible enhancement (recommended default).
+    #[default]
+    Warm,
+    /// Rich, unmistakably audible classic turntable & groove texture.
+    Classic,
+}
+
+impl VinylIntensity {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Reference => "Ref",
+            Self::Warm => "Warm",
+            Self::Classic => "Classic",
+        }
+    }
+}
+
 impl VinylMode {
     pub fn from_u8(v: u8) -> Self {
         match v {
@@ -336,11 +357,18 @@ impl RecursiveSineOsc {
 pub struct VinylDsp {
     enabled: bool,
     mode: VinylMode,
+    intensity: VinylIntensity,
     sample_rate: u32,
+
+    base_gains_db: [f32; 5],
+    base_vib_lpf_fc: f64,
+    base_noise_lpf1_fc: f64,
 
     vib_gain: f64,
     arm_a_gain: f32,
     arm_b_gain: f32,
+    arm_rumble_a_gain: f32,
+    arm_rumble_b_gain: f32,
     stylus_gain: f64,
     mls_gain: f64,
     lfsr_seeds: [u32; 4],
@@ -351,9 +379,11 @@ pub struct VinylDsp {
     vib_delay_r: Vec<f32>,
     vib_delay_idx: usize,
 
-    // Module 2: Arm Resonance
+    // Module 2: Arm Resonance (+ optional desktop-audible mechanical rumble harmonics)
     arm_osc_a: RecursiveSineOsc,
     arm_osc_b: RecursiveSineOsc,
+    arm_rumble_a: RecursiveSineOsc,
+    arm_rumble_b: RecursiveSineOsc,
 
     // Module 3: Stylus Micro-Impulse
     stylus_wf: Vec<f32>,
@@ -378,10 +408,16 @@ impl VinylDsp {
         let mut dsp = Self {
             enabled: false,
             mode: VinylMode::Standard,
+            intensity: VinylIntensity::default(),
             sample_rate: 44100,
+            base_gains_db: prof.gains_db,
+            base_vib_lpf_fc: prof.vib_lpf_fc,
+            base_noise_lpf1_fc: prof.noise_lpf1_fc,
             vib_gain: db_to_lin(prof.gains_db[0]) as f64,
             arm_a_gain: db_to_lin(prof.gains_db[1]),
             arm_b_gain: db_to_lin(prof.gains_db[2]),
+            arm_rumble_a_gain: 0.0,
+            arm_rumble_b_gain: 0.0,
             stylus_gain: db_to_lin(prof.gains_db[3]) as f64,
             mls_gain: db_to_lin(prof.gains_db[4]) as f64,
             lfsr_seeds: prof.lfsr_seeds,
@@ -391,6 +427,8 @@ impl VinylDsp {
             vib_delay_idx: 0,
             arm_osc_a: RecursiveSineOsc::new(),
             arm_osc_b: RecursiveSineOsc::new(),
+            arm_rumble_a: RecursiveSineOsc::new(),
+            arm_rumble_b: RecursiveSineOsc::new(),
             stylus_wf: Vec::new(),
             stylus_period: 63000,
             sty_cnt_pos_l: 0,
@@ -424,8 +462,67 @@ impl VinylDsp {
         self.mode = mode;
     }
 
+    pub fn intensity(&self) -> VinylIntensity {
+        self.intensity
+    }
+
+    pub fn set_intensity(&mut self, intensity: VinylIntensity) {
+        if self.intensity != intensity {
+            self.intensity = intensity;
+            self.apply_intensity_params();
+        }
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    fn apply_intensity_params(&mut self) {
+        let fs = self.sample_rate;
+        let (vib_boost, arm_boost, rumble_a_db, rumble_b_db, sty_boost, mls_boost, vib_lpf, noise_lpf1) =
+            match self.intensity {
+                VinylIntensity::Reference => (
+                    0.0_f32,
+                    0.0_f32,
+                    -120.0_f32,
+                    -120.0_f32,
+                    0.0_f32,
+                    0.0_f32,
+                    self.base_vib_lpf_fc,
+                    self.base_noise_lpf1_fc,
+                ),
+                VinylIntensity::Warm => (
+                    8.0_f32,
+                    10.0_f32,
+                    -42.0_f32,
+                    -120.0_f32,
+                    26.0_f32,
+                    15.0_f32,
+                    380.0_f64,
+                    95.0_f64,
+                ),
+                VinylIntensity::Classic => (
+                    12.5_f32,
+                    14.0_f32,
+                    -35.0_f32,
+                    -40.0_f32,
+                    37.0_f32,
+                    21.0_f32,
+                    680.0_f64,
+                    180.0_f64,
+                ),
+            };
+
+        self.vib_gain = db_to_lin(self.base_gains_db[0] + vib_boost) as f64;
+        self.arm_a_gain = db_to_lin(self.base_gains_db[1] + arm_boost);
+        self.arm_b_gain = db_to_lin(self.base_gains_db[2] + arm_boost);
+        self.arm_rumble_a_gain = db_to_lin(rumble_a_db);
+        self.arm_rumble_b_gain = db_to_lin(rumble_b_db);
+        self.stylus_gain = db_to_lin(self.base_gains_db[3] + sty_boost) as f64;
+        self.mls_gain = db_to_lin(self.base_gains_db[4] + mls_boost) as f64;
+
+        self.vib_stages[6].set_lpf2(fs, vib_lpf, FRAC_1_SQRT_2);
+        self.noise_stages[0].set_lpf1(fs, noise_lpf1);
     }
 
     pub fn configure(&mut self, fs: u32) {
@@ -447,6 +544,8 @@ impl VinylDsp {
         // Module 2: Tonearm resonance oscillators
         self.arm_osc_a.configure(fs, prof.freqs[0]);
         self.arm_osc_b.configure(fs, prof.freqs[1]);
+        self.arm_rumble_a.configure(fs, 29.5);
+        self.arm_rumble_b.configure(fs, 44.0);
 
         // Module 3: Stylus micro-impulse table + smoothing LPF
         self.stylus_wf = if fs >= 352_800 {
@@ -480,6 +579,7 @@ impl VinylDsp {
         );
         self.noise_stages[2].set_lpf2(fs, prof.noise_lpf2.0, prof.noise_lpf2.1);
 
+        self.apply_intensity_params();
         self.reset();
     }
 
@@ -493,6 +593,8 @@ impl VinylDsp {
 
         self.arm_osc_a.reset();
         self.arm_osc_b.reset();
+        self.arm_rumble_a.reset();
+        self.arm_rumble_b.reset();
 
         self.sty_cnt_pos_l = 0;
         self.sty_cnt_neg_l = ((self.stylus_period as f32 * 0.5) as usize) % self.stylus_period;
@@ -533,6 +635,12 @@ impl VinylDsp {
                     v_l = stage.step_l(v_l);
                     v_r = stage.step_r(v_r);
                 }
+                if self.intensity != VinylIntensity::Reference {
+                    // Gentle analog soft-saturation on boosted wet feedback so loud 50 Hz
+                    // transients stay warm and never harsh-clip.
+                    v_l = 0.45 * (v_l / 0.45).tanh();
+                    v_r = 0.45 * (v_r / 0.45).tanh();
+                }
                 let idx = self.vib_delay_idx;
                 let d_l = self.vib_delay_l[idx];
                 let d_r = self.vib_delay_r[idx];
@@ -544,8 +652,14 @@ impl VinylDsp {
             }
 
             if use_arm {
-                let arm = self.arm_a_gain * self.arm_osc_a.next()
+                let mut arm = self.arm_a_gain * self.arm_osc_a.next()
                     + self.arm_b_gain * self.arm_osc_b.next();
+                if self.arm_rumble_a_gain > 0.0 {
+                    arm += self.arm_rumble_a_gain * self.arm_rumble_a.next();
+                }
+                if self.arm_rumble_b_gain > 0.0 {
+                    arm += self.arm_rumble_b_gain * self.arm_rumble_b.next();
+                }
                 out_l += arm;
                 out_r -= arm;
             }
@@ -688,6 +802,71 @@ mod tests {
             energy += frame[0].abs();
         }
         assert!(energy > 1e-3);
+    }
+
+    #[test]
+    fn intensity_tiers_monotonically_increase_audible_effect() {
+        for mode in [
+            VinylMode::Standard,
+            VinylMode::ArmResonance,
+            VinylMode::TurntableResonance,
+            VinylMode::SurfaceNoise,
+        ] {
+            let mut rms_per_tier = Vec::new();
+            for intensity in [
+                VinylIntensity::Reference,
+                VinylIntensity::Warm,
+                VinylIntensity::Classic,
+            ] {
+                let fs = 48000u32;
+                let mut dsp = VinylDsp::new(fs);
+                dsp.set_enabled(true);
+                dsp.set_mode(mode);
+                dsp.set_intensity(intensity);
+
+                let frames = fs as usize * 2;
+                let mut buf = vec![0.0_f32; frames * 2];
+                for i in 0..frames {
+                    let t = i as f64 / fs as f64;
+                    let s = (0.18 * (2.0 * PI * 55.0 * t).sin()
+                        + 0.14 * (2.0 * PI * 220.0 * t).sin()
+                        + 0.10 * (2.0 * PI * 880.0 * t).sin()) as f32;
+                    buf[i * 2] = s;
+                    buf[i * 2 + 1] = s;
+                }
+                let orig = buf.clone();
+                dsp.process_f32(&mut buf);
+                assert!(buf.iter().all(|v| v.is_finite() && v.abs() < 1.5));
+
+                let mut sq = 0.0_f64;
+                let mut peak = 0.0_f64;
+                for (a, b) in buf.iter().zip(orig.iter()) {
+                    let d = (*a - *b) as f64;
+                    sq += d * d;
+                    if d.abs() > peak {
+                        peak = d.abs();
+                    }
+                }
+                let rms = (sq / buf.len() as f64).sqrt();
+                let rms_db = 20.0 * rms.max(1e-12).log10();
+                let peak_db = 20.0 * peak.max(1e-12).log10();
+                eprintln!(
+                    "mode={:?} intensity={:?} -> wet_rms={:.2} dBFS, wet_peak={:.2} dBFS",
+                    mode, intensity, rms_db, peak_db
+                );
+                rms_per_tier.push(rms);
+            }
+            assert!(
+                rms_per_tier[1] > rms_per_tier[0] * 1.5,
+                "Warm must be clearly stronger than Reference for {:?}",
+                mode
+            );
+            assert!(
+                rms_per_tier[2] > rms_per_tier[1] * 1.3,
+                "Classic must be clearly stronger than Warm for {:?}",
+                mode
+            );
+        }
     }
 
     #[test]

@@ -802,6 +802,58 @@ select:focus {
   margin-top: calc(4px * var(--ui-scale));
 }
 
+.vinyl-intensity-row {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--ui-scale));
+  margin-bottom: calc(2px * var(--ui-scale));
+}
+
+.vinyl-intensity-label {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--text-muted);
+  letter-spacing: 0.4px;
+}
+
+.vinyl-intensity-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: calc(6px * var(--ui-scale));
+}
+
+.intensity-btn {
+  text-align: center;
+  background: #101016;
+  border: 1px solid var(--border);
+  border-radius: calc(7px * var(--ui-scale));
+  padding: calc(7px * var(--ui-scale)) calc(6px * var(--ui-scale));
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(2px * var(--ui-scale));
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.intensity-btn strong {
+  font-size: calc(11.5px * var(--ui-scale));
+}
+
+.intensity-btn span {
+  font-size: calc(9.5px * var(--ui-scale));
+  color: var(--text-muted);
+}
+
+.intensity-btn.active {
+  border-color: var(--gold);
+  background: rgba(212, 175, 55, 0.18);
+}
+
+.intensity-btn.active strong {
+  color: var(--gold-bright);
+}
+
 .vinyl-modes {
   display: grid;
   grid-template-columns: 1fr 1fr;
