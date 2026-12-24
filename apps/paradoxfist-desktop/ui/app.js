@@ -20,15 +20,23 @@ let shuffleOn = false;
 let repeatOn = true;
 let devicesCache = [];
 
+const VINYL_INTENSITY_LABEL = {
+  Reference: "参考",
+  Warm: "温润",
+  Classic: "浓郁",
+};
+
 let dspState = {
   direct_source: false,
   hf_restore: {
     enabled: false,
     strength: "Standard",
     auto_lossy_only: true,
+    upsample_2x: false,
   },
   vinyl_enabled: false,
   vinyl_mode: "Standard",
+  vinyl_intensity: "Warm",
   eq: {
     enabled: false,
     gains_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -337,6 +345,7 @@ function syncDspControlsUI() {
   document.getElementById("chk-direct").checked = dspState.direct_source;
   document.getElementById("chk-hf").checked = dspState.hf_restore.enabled;
   document.getElementById("chk-hf-auto-lossy").checked = dspState.hf_restore.auto_lossy_only;
+  document.getElementById("chk-hf-upsample").checked = Boolean(dspState.hf_restore.upsample_2x);
   document.getElementById("chk-vinyl").checked = dspState.vinyl_enabled;
   document.getElementById("chk-eq").checked = dspState.eq.enabled;
   document.getElementById("chk-auto-preamp").checked = dspState.eq.auto_preamp;
@@ -349,6 +358,10 @@ function syncDspControlsUI() {
     btn.classList.toggle("active", btn.dataset.mode === dspState.vinyl_mode);
   });
 
+  document.querySelectorAll("#vinyl-intensity .intensity-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.intensity === dspState.vinyl_intensity);
+  });
+
   const qDirect = document.getElementById("quick-direct");
   qDirect.classList.toggle("on", dspState.direct_source);
   qDirect.textContent = dspState.direct_source ? "源码直通 ON" : "源码直通 OFF";
@@ -356,12 +369,16 @@ function syncDspControlsUI() {
   const qHf = document.getElementById("quick-hf");
   const hfActive = dspState.hf_restore.enabled && !dspState.direct_source;
   qHf.classList.toggle("on", hfActive);
-  qHf.textContent = hfActive ? `高频修复 · ${dspState.hf_restore.strength}` : "高频修复 OFF";
+  const upTag = dspState.hf_restore.upsample_2x ? " 2×" : "";
+  qHf.textContent = hfActive ? `高频修复 · ${dspState.hf_restore.strength}${upTag}` : "高频修复 OFF";
 
   const qVinyl = document.getElementById("quick-vinyl");
   const vinylActive = dspState.vinyl_enabled && !dspState.direct_source;
   qVinyl.classList.toggle("on", vinylActive);
-  qVinyl.textContent = vinylActive ? `黑胶 · ${dspState.vinyl_mode}` : "黑胶引擎 OFF";
+  const intLbl = VINYL_INTENSITY_LABEL[dspState.vinyl_intensity] || dspState.vinyl_intensity;
+  qVinyl.textContent = vinylActive
+    ? `黑胶 · ${dspState.vinyl_mode} (${intLbl})`
+    : "黑胶引擎 OFF";
 
   const qEq = document.getElementById("quick-eq");
   const eqActive = dspState.eq.enabled && !dspState.direct_source;
@@ -1263,6 +1280,14 @@ async function bootstrap() {
     dspState.hf_restore.auto_lossy_only = e.target.checked;
     pushDspSettings();
   });
+  document.getElementById("chk-hf-upsample").addEventListener("change", (e) => {
+    dspState.hf_restore.upsample_2x = e.target.checked;
+    if (e.target.checked) {
+      dspState.hf_restore.enabled = true;
+      dspState.direct_source = false;
+    }
+    pushDspSettings();
+  });
   document.querySelectorAll("#hf-modes .mode-card").forEach((btn) => {
     btn.addEventListener("click", () => {
       dspState.hf_restore.strength = btn.dataset.strength;
@@ -1279,6 +1304,14 @@ async function bootstrap() {
   document.querySelectorAll("#vinyl-modes .mode-card").forEach((btn) => {
     btn.addEventListener("click", () => {
       dspState.vinyl_mode = btn.dataset.mode;
+      dspState.vinyl_enabled = true;
+      dspState.direct_source = false;
+      pushDspSettings();
+    });
+  });
+  document.querySelectorAll("#vinyl-intensity .intensity-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      dspState.vinyl_intensity = btn.dataset.intensity;
       dspState.vinyl_enabled = true;
       dspState.direct_source = false;
       pushDspSettings();
@@ -1386,6 +1419,14 @@ async function bootstrap() {
     document.getElementById("sel-backend").value = initSnap.output_cfg.backend;
     document.getElementById("sel-dsd-mode").value = initSnap.output_cfg.dsd_mode;
     renderDeviceSelect(initSnap.output_cfg.device_id);
+  }
+  if (initSnap && initSnap.dsp) {
+    dspState = {
+      ...dspState,
+      ...initSnap.dsp,
+      hf_restore: { ...dspState.hf_restore, ...(initSnap.dsp.hf_restore || {}) },
+      eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
+    };
   }
   syncDspControlsUI();
   await loadTracks();

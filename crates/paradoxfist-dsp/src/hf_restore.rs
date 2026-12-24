@@ -31,6 +31,9 @@ pub struct HfRestoreConfig {
     pub strength: HfRestoreStrength,
     /// Automatically bypass lossless / Hi-Res / DSD sources so bit-perfect tracks stay untouched.
     pub auto_lossy_only: bool,
+    /// Optionally upsample PCM 2x (e.g. 44.1/48 kHz -> 88.2/96 kHz) via FFT resampler before restoration.
+    #[serde(default)]
+    pub upsample_2x: bool,
 }
 
 impl Default for HfRestoreConfig {
@@ -39,6 +42,7 @@ impl Default for HfRestoreConfig {
             enabled: false,
             strength: HfRestoreStrength::Standard,
             auto_lossy_only: true,
+            upsample_2x: false,
         }
     }
 }
@@ -643,6 +647,7 @@ mod tests {
             enabled: true,
             strength: HfRestoreStrength::Strong,
             auto_lossy_only: true,
+            upsample_2x: false,
         });
         dsp.set_source_is_lossy(false);
         dsp.reset();
@@ -676,6 +681,7 @@ mod tests {
             enabled: true,
             strength: HfRestoreStrength::Subtle,
             auto_lossy_only: true,
+            upsample_2x: false,
         });
         dsp_subtle.reset();
         dsp_subtle.process_f32(&mut subtle);
@@ -686,6 +692,7 @@ mod tests {
             enabled: true,
             strength: HfRestoreStrength::Strong,
             auto_lossy_only: true,
+            upsample_2x: false,
         });
         dsp_strong.reset();
         dsp_strong.process_f32(&mut strong);
@@ -730,6 +737,7 @@ mod tests {
                 enabled: true,
                 strength: HfRestoreStrength::Standard,
                 auto_lossy_only: false,
+                upsample_2x: false,
             });
             dsp.reset();
             let frames = 8_000usize;
@@ -767,6 +775,7 @@ mod tests {
             enabled: true,
             strength: HfRestoreStrength::Standard,
             auto_lossy_only: true,
+            upsample_2x: false,
         });
         dsp_low.reset();
         dsp_low.process_f32(&mut buf_low);
@@ -792,6 +801,7 @@ mod tests {
             enabled: true,
             strength: HfRestoreStrength::Standard,
             auto_lossy_only: true,
+            upsample_2x: false,
         });
         dsp_wide.reset();
         dsp_wide.process_f32(&mut buf_wide);

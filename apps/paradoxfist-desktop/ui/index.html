@@ -202,6 +202,23 @@
                   <text x="234" y="72" fill="rgba(160,164,180,0.55)" font-size="8.5" font-family="Segoe UI, sans-serif" letter-spacing="1.2">F64 TDF-II · 44.1–384 KHZ</text>
                 </svg>
               </div>
+              <div class="vinyl-intensity-row">
+                <span class="vinyl-intensity-label">效果浓度</span>
+                <div class="vinyl-intensity-group" id="vinyl-intensity">
+                  <button class="intensity-btn" data-intensity="Reference" title="参考级微韵调校，适合极静夜听高敏耳塞">
+                    <strong>参考级</strong>
+                    <span>Ref · 0 dB</span>
+                  </button>
+                  <button class="intensity-btn active" data-intensity="Warm" title="桌面音箱/耳机推荐，明显可闻黑胶温润感">
+                    <strong>温润增强</strong>
+                    <span>推荐 · 明显</span>
+                  </button>
+                  <button class="intensity-btn" data-intensity="Classic" title="丰厚盘音共鸣与黑胶颗粒质感，盲听立辨">
+                    <strong>浓郁黑胶</strong>
+                    <span>强烈 · 复古</span>
+                  </button>
+                </div>
+              </div>
               <div class="vinyl-modes" id="vinyl-modes">
                 <button class="mode-card active" data-mode="Standard">
                   <strong>Standard · 标准</strong>
@@ -230,6 +247,10 @@
                   <p class="card-sub">纯 Rust 浮点自适应截止检测 · 偶/奇次谐波重建与瞬态空气感补偿（44.1 – 384 kHz）</p>
                 </div>
                 <div class="eq-head-right">
+                  <label class="inline-check" title="对 44.1–96 kHz PCM 先经 rubato FFT 2× 升频再重建超高频空气感">
+                    <input type="checkbox" id="chk-hf-upsample" />
+                    <span>2× 升频 (FFT)</span>
+                  </label>
                   <label class="inline-check">
                     <input type="checkbox" id="chk-hf-auto-lossy" checked />
                     <span>仅对有损音源生效（无损 / DSD 自动旁路）</span>

@@ -403,7 +403,7 @@ impl WasapiStream {
             SampleFormat::Dop24 => {
                 self.byte_scratch.clear();
                 self.byte_scratch.reserve(frames * 6);
-                for sample4 in dop32_bytes[..frames * 8].chunks_exact(4) {
+                for sample4 in dop32_bytes[..frames * 8].as_chunks::<4>().0 {
                     self.byte_scratch.extend_from_slice(&sample4[1..4]);
                 }
                 self.render_client

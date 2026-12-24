@@ -7,7 +7,7 @@ pub mod vinyl;
 use eq10::{Eq10Config, Equalizer10};
 use hf_restore::{HfRestoreConfig, HfRestoreDsp};
 use serde::{Deserialize, Serialize};
-use vinyl::{VinylDsp, VinylMode};
+use vinyl::{VinylDsp, VinylIntensity, VinylMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DspSettings {
@@ -16,6 +16,8 @@ pub struct DspSettings {
     pub hf_restore: HfRestoreConfig,
     pub vinyl_enabled: bool,
     pub vinyl_mode: VinylMode,
+    #[serde(default)]
+    pub vinyl_intensity: VinylIntensity,
     pub eq: Eq10Config,
     /// Software volume in linear [0.0, 1.0], ignored in bit-perfect Direct Source / DoP mode.
     pub volume: f32,
@@ -28,6 +30,7 @@ impl Default for DspSettings {
             hf_restore: HfRestoreConfig::default(),
             vinyl_enabled: false,
             vinyl_mode: VinylMode::Standard,
+            vinyl_intensity: VinylIntensity::default(),
             eq: Eq10Config::default(),
             volume: 1.0,
         }
@@ -80,6 +83,7 @@ impl DspChain {
         self.hf_restore.set_config(hf_cfg);
         self.vinyl.set_enabled(!s.direct_source && s.vinyl_enabled);
         self.vinyl.set_mode(s.vinyl_mode);
+        self.vinyl.set_intensity(s.vinyl_intensity);
         let mut eq_cfg = s.eq;
         if s.direct_source {
             eq_cfg.enabled = false;
@@ -141,6 +145,8 @@ mod tests {
         let parsed: DspSettings = serde_json::from_str(legacy_json).unwrap();
         assert!(!parsed.hf_restore.enabled);
         assert!(parsed.hf_restore.auto_lossy_only);
+        assert!(!parsed.hf_restore.upsample_2x);
+        assert_eq!(parsed.vinyl_intensity, VinylIntensity::Warm);
     }
 
     #[test]
