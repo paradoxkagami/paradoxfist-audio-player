@@ -479,11 +479,18 @@ fn drain_stop_or_play_cmds(
     should_break
 }
 
-fn format_dsp_chain_label(dsp: DspSettings) -> String {
+fn format_dsp_chain_label(dsp: DspSettings, is_lossy: bool) -> String {
     if dsp.direct_source {
         return "Direct Source".to_string();
     }
     let mut parts = Vec::new();
+    if dsp.hf_restore.enabled {
+        if !dsp.hf_restore.auto_lossy_only || is_lossy {
+            parts.push(format!("HF Restore({:?})", dsp.hf_restore.strength));
+        } else {
+            parts.push("HF Restore(Bypass)".to_string());
+        }
+    }
     if dsp.vinyl_enabled {
         parts.push(format!("AnalogVinyl({:?})", dsp.vinyl_mode));
     }
@@ -501,6 +508,7 @@ fn build_pcm_signal_path(
     codec: &str,
     src_sr: u32,
     src_bits: u16,
+    is_lossy: bool,
     dsp: DspSettings,
     stream: &ActiveStreamInfo,
 ) -> String {
@@ -509,7 +517,7 @@ fn build_pcm_signal_path(
         codec,
         src_sr as f64 / 1000.0,
         src_bits,
-        format_dsp_chain_label(dsp),
+        format_dsp_chain_label(dsp, is_lossy),
         stream.format_label
     )
 }
@@ -527,7 +535,7 @@ fn build_dsd_pcm_signal_path(
         codec_label,
         dsd_mhz,
         pcm_rate as f64 / 1000.0,
-        format_dsp_chain_label(dsp),
+        format_dsp_chain_label(dsp, false),
         stream.format_label
     );
     if let Some(note) = fallback_note {
@@ -555,6 +563,7 @@ fn play_pcm_track(
 
     let out_cfg = shared.output_cfg.lock().unwrap().clone();
     let mut dsp = DspChain::new(info.sample_rate);
+    dsp.set_source_is_lossy(info.is_lossy);
     let init_dsp = *shared.dsp_settings.lock().unwrap();
     dsp.apply_settings(init_dsp);
 
@@ -583,6 +592,7 @@ fn play_pcm_track(
                     &info.codec_name,
                     info.sample_rate,
                     info.bits_per_sample,
+                    info.is_lossy,
                     init_dsp,
                     &stream_info,
                 );
@@ -605,6 +615,7 @@ fn play_pcm_track(
                             &info.codec_name,
                             info.sample_rate,
                             info.bits_per_sample,
+                            info.is_lossy,
                             latest_dsp,
                             &stream_info,
                         );
@@ -716,6 +727,7 @@ fn play_pcm_track(
             &info.codec_name,
             info.sample_rate,
             info.bits_per_sample,
+            info.is_lossy,
             init_dsp,
             &stream_info,
         );
@@ -742,6 +754,7 @@ fn play_pcm_track(
                     &info.codec_name,
                     info.sample_rate,
                     info.bits_per_sample,
+                    info.is_lossy,
                     latest_dsp,
                     &stream_info,
                 );

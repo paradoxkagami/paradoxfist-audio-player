@@ -94,6 +94,7 @@
               <!-- Quick DSP Status Pills -->
               <div class="quick-dsp-row">
                 <button id="quick-direct" class="status-chip">源码直通 OFF</button>
+                <button id="quick-hf" class="status-chip">高频修复 OFF</button>
                 <button id="quick-vinyl" class="status-chip">黑胶引擎 OFF</button>
                 <button id="quick-eq" class="status-chip">10段 EQ OFF</button>
               </div>
@@ -217,6 +218,40 @@
                 <button class="mode-card" data-mode="SurfaceNoise">
                   <strong>Surface Noise · 表面噪声</strong>
                   <span>双 LFSR 模拟沟槽底噪 + 唱针微脉冲</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- High-Frequency Restoration (Lossy Exciter) Card -->
+            <div class="card card-wide">
+              <div class="card-head">
+                <div>
+                  <h2>高频修复引擎（HF Restore）</h2>
+                  <p class="card-sub">纯 Rust 浮点自适应截止检测 · 偶/奇次谐波重建与瞬态空气感补偿（44.1 – 384 kHz）</p>
+                </div>
+                <div class="eq-head-right">
+                  <label class="inline-check">
+                    <input type="checkbox" id="chk-hf-auto-lossy" checked />
+                    <span>仅对有损音源生效（无损 / DSD 自动旁路）</span>
+                  </label>
+                  <label class="switch">
+                    <input type="checkbox" id="chk-hf" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="hf-modes" id="hf-modes">
+                <button class="mode-card" data-strength="Subtle">
+                  <strong>Subtle · 温和</strong>
+                  <span>轻度空气感恢复（适合 256–320 kbps 有损音源）</span>
+                </button>
+                <button class="mode-card active" data-strength="Standard">
+                  <strong>Standard · 标准</strong>
+                  <span>均衡谐波外推与瞬态提亮（适合 160–256 kbps）</span>
+                </button>
+                <button class="mode-card" data-strength="Strong">
+                  <strong>Strong · 强力</strong>
+                  <span>强化缺失频段重建（适合 128 kbps 及以下音源）</span>
                 </button>
               </div>
             </div>

@@ -808,6 +808,12 @@ select:focus {
   gap: calc(8px * var(--ui-scale));
 }
 
+.hf-modes {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: calc(8px * var(--ui-scale));
+}
+
 .mode-card {
   text-align: left;
   background: #101016;
