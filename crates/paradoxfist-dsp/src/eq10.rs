@@ -187,7 +187,7 @@ impl Equalizer10 {
         if !self.config.enabled || pcm.len() < 2 {
             return;
         }
-        for frame in pcm.chunks_exact_mut(2) {
+        for frame in pcm.as_chunks_mut::<2>().0 {
             let mut l = frame[0] as f64 * self.preamp_lin;
             let mut r = frame[1] as f64 * self.preamp_lin;
             for band in &mut self.bands {

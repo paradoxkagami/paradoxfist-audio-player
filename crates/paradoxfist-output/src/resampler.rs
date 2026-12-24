@@ -69,7 +69,7 @@ impl StereoResampler {
             out.extend_from_slice(interleaved_in);
             return;
         };
-        for frame in interleaved_in.chunks_exact(2) {
+        for frame in interleaved_in.as_chunks::<2>().0 {
             self.in_l.push(frame[0]);
             self.in_r.push(frame[1]);
         }

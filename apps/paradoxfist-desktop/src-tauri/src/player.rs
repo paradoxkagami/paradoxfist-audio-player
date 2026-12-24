@@ -481,14 +481,40 @@ fn drain_stop_or_play_cmds(
 
 #[inline]
 fn dsp_requires_pcm(dsp: DspSettings) -> bool {
-    !dsp.direct_source && (dsp.vinyl_enabled || dsp.eq.enabled)
+    !dsp.direct_source
+        && (dsp.vinyl_enabled
+            || dsp.eq.enabled
+            || (dsp.hf_restore.enabled && !dsp.hf_restore.auto_lossy_only))
 }
 
-fn format_dsp_chain_label(dsp: DspSettings) -> String {
+#[inline]
+fn effective_pcm_dsp_rate(src_sr: u32, is_lossy: bool, dsp: DspSettings) -> u32 {
+    if !dsp.direct_source
+        && dsp.hf_restore.enabled
+        && dsp.hf_restore.upsample_2x
+        && (!dsp.hf_restore.auto_lossy_only || is_lossy)
+        && src_sr > 0
+        && src_sr <= 96_000
+    {
+        src_sr.saturating_mul(2)
+    } else {
+        src_sr
+    }
+}
+
+fn format_dsp_chain_label(dsp: DspSettings, is_lossy: bool) -> String {
     if dsp.direct_source {
         return "Direct Source".to_string();
     }
     let mut parts = Vec::new();
+    if dsp.hf_restore.enabled {
+        if !dsp.hf_restore.auto_lossy_only || is_lossy {
+            let up = if dsp.hf_restore.upsample_2x { " 2×" } else { "" };
+            parts.push(format!("HF Restore({:?}{})", dsp.hf_restore.strength, up));
+        } else {
+            parts.push("HF Restore(Bypass)".to_string());
+        }
+    }
     if dsp.vinyl_enabled {
         parts.push(format!(
             "AnalogVinyl({:?} · {})",
@@ -509,16 +535,24 @@ fn format_dsp_chain_label(dsp: DspSettings) -> String {
 fn build_pcm_signal_path(
     codec: &str,
     src_sr: u32,
+    dsp_sr: u32,
     src_bits: u16,
+    is_lossy: bool,
     dsp: DspSettings,
     stream: &ActiveStreamInfo,
 ) -> String {
+    let up_tag = if dsp_sr > src_sr {
+        format!("  →  2× {:.1}kHz", dsp_sr as f64 / 1000.0)
+    } else {
+        String::new()
+    };
     format!(
-        "{} {:.1}kHz/{}bit  →  {}  →  {}",
+        "{} {:.1}kHz/{}bit{}  →  {}  →  {}",
         codec,
         src_sr as f64 / 1000.0,
         src_bits,
-        format_dsp_chain_label(dsp),
+        up_tag,
+        format_dsp_chain_label(dsp, is_lossy),
         stream.format_label
     )
 }
@@ -536,7 +570,7 @@ fn build_dsd_pcm_signal_path(
         codec_label,
         dsd_mhz,
         pcm_rate as f64 / 1000.0,
-        format_dsp_chain_label(dsp),
+        format_dsp_chain_label(dsp, false),
         stream.format_label
     );
     if let Some(note) = fallback_note {
@@ -563,19 +597,22 @@ fn play_pcm_track(
     }
 
     let out_cfg = shared.output_cfg.lock().unwrap().clone();
-    let mut dsp = DspChain::new(info.sample_rate);
     let init_dsp = *shared.dsp_settings.lock().unwrap();
+    let dsp_rate = effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, init_dsp);
+    let mut pre_upsampler = StereoResampler::new(info.sample_rate, dsp_rate);
+    let mut dsp = DspChain::new(dsp_rate);
+    dsp.set_source_is_lossy(info.is_lossy);
     dsp.apply_settings(init_dsp);
 
     // Branch 1: ASIO PCM output
     if out_cfg.backend == OutputBackend::Asio {
         if let Some(clsid) = out_cfg.device_id.as_deref() {
-            let rb = HeapRb::<f32>::new((info.sample_rate as usize / 2).max(16384) * 2);
+            let rb = HeapRb::<f32>::new((dsp_rate as usize / 2).max(16384) * 2);
             let (mut prod, cons) = rb.split();
             let asio = AsioStream::open(
                 clsid,
                 &out_cfg.device_name,
-                info.sample_rate,
+                dsp_rate,
                 false,
                 false,
                 Some(cons),
@@ -591,13 +628,16 @@ fn play_pcm_track(
                 s.signal_path = build_pcm_signal_path(
                     &info.codec_name,
                     info.sample_rate,
+                    dsp_rate,
                     info.bits_per_sample,
+                    info.is_lossy,
                     init_dsp,
                     &stream_info,
                 );
             }
 
             let mut decoded = Vec::with_capacity(8192);
+            let mut dsp_buf = Vec::with_capacity(16384);
             let mut frames_played = 0u64;
             let mut base_ms = start_ms;
             let mut eof = false;
@@ -608,12 +648,28 @@ fn play_pcm_track(
                 }
                 let latest_dsp = *shared.dsp_settings.lock().unwrap();
                 if latest_dsp != dsp.settings() {
+                    if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_dsp)
+                        != dsp_rate
+                    {
+                        let cur_pos = clamp_pos(
+                            base_ms + (frames_played * 1000) / dsp_rate.max(1) as u64,
+                            info.duration_ms,
+                        );
+                        *pending_play = Some(PlayRequest {
+                            path: path.clone(),
+                            start_ms: cur_pos,
+                            start_paused: shared.pause_flag.load(Ordering::Acquire),
+                        });
+                        break;
+                    }
                     dsp.apply_settings(latest_dsp);
                     if let Ok(mut s) = shared.snapshot.lock() {
                         s.signal_path = build_pcm_signal_path(
                             &info.codec_name,
                             info.sample_rate,
+                            dsp_rate,
                             info.bits_per_sample,
+                            info.is_lossy,
                             latest_dsp,
                             &stream_info,
                         );
@@ -622,6 +678,7 @@ fn play_pcm_track(
                 let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                 if seek != u64::MAX {
                     let _ = decoder.seek_ms(seek);
+                    pre_upsampler.reset();
                     dsp.reset();
                     asio.flush_sync();
                     base_ms = seek;
@@ -638,9 +695,25 @@ fn play_pcm_track(
                         if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
+                        let latest_p = *shared.dsp_settings.lock().unwrap();
+                        if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_p)
+                            != dsp_rate
+                        {
+                            let cur_pos = clamp_pos(
+                                base_ms + (frames_played * 1000) / dsp_rate.max(1) as u64,
+                                info.duration_ms,
+                            );
+                            *pending_play = Some(PlayRequest {
+                                path: path.clone(),
+                                start_ms: cur_pos,
+                                start_paused: true,
+                            });
+                            break;
+                        }
                         let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                         if seek_p != u64::MAX {
                             let _ = decoder.seek_ms(seek_p);
+                            pre_upsampler.reset();
                             dsp.reset();
                             asio.flush_sync();
                             base_ms = seek_p;
@@ -651,6 +724,9 @@ fn play_pcm_track(
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
+                    if pending_play.is_some() {
+                        break;
+                    }
                     asio.set_paused(false);
                     continue;
                 }
@@ -659,24 +735,42 @@ fn play_pcm_track(
                     .map_err(|e| e.to_string())?
                 {
                     eof = true;
+                    dsp_buf.clear();
+                    pre_upsampler.flush(&mut dsp_buf);
+                    if !dsp_buf.is_empty() {
+                        let _ = dsp.process_f32(&mut dsp_buf);
+                        let mut offset = 0;
+                        while offset < dsp_buf.len() && !shared.stop_flag.load(Ordering::Acquire) {
+                            let pushed = prod.push_slice(&dsp_buf[offset..]);
+                            offset += pushed;
+                            if pushed == 0 {
+                                thread::sleep(Duration::from_millis(4));
+                            }
+                        }
+                    }
                     break;
                 }
-                let (pl, pr) = dsp.process_f32(&mut decoded);
+                dsp_buf.clear();
+                pre_upsampler.process(&decoded, &mut dsp_buf);
+                if dsp_buf.is_empty() {
+                    continue;
+                }
+                let (pl, pr) = dsp.process_f32(&mut dsp_buf);
                 let mut offset = 0;
-                while offset < decoded.len() && !shared.stop_flag.load(Ordering::Acquire) {
+                while offset < dsp_buf.len() && !shared.stop_flag.load(Ordering::Acquire) {
                     if shared.pause_flag.load(Ordering::Acquire)
                         || shared.seek_target_ms.load(Ordering::Acquire) != u64::MAX
                     {
                         break;
                     }
-                    let pushed = prod.push_slice(&decoded[offset..]);
+                    let pushed = prod.push_slice(&dsp_buf[offset..]);
                     offset += pushed;
                     if pushed == 0 {
                         thread::sleep(Duration::from_millis(4));
                     }
                 }
                 frames_played += (offset / 2) as u64;
-                let pos_ms = base_ms + (frames_played * 1000) / info.sample_rate.max(1) as u64;
+                let pos_ms = base_ms + (frames_played * 1000) / dsp_rate.max(1) as u64;
                 if let Ok(mut s) = shared.snapshot.lock() {
                     s.position_ms = clamp_pos(pos_ms, info.duration_ms);
                     s.peak_l = pl;
@@ -700,7 +794,7 @@ fn play_pcm_track(
     let mut fallback_msg: Option<String> = None;
     let mut stream = match WasapiStream::open(
         out_cfg.device_id.as_deref(),
-        info.sample_rate,
+        dsp_rate,
         want_excl,
         false,
     ) {
@@ -709,7 +803,7 @@ fn play_pcm_track(
             let msg = format!("Exclusive fallback to Shared: {}", e);
             log::warn!("{}", msg);
             fallback_msg = Some(msg);
-            WasapiStream::open(out_cfg.device_id.as_deref(), info.sample_rate, false, false)
+            WasapiStream::open(out_cfg.device_id.as_deref(), dsp_rate, false, false)
                 .map_err(|e2| e2.to_string())?
         }
         Err(e) => return Err(e.to_string()),
@@ -717,14 +811,16 @@ fn play_pcm_track(
 
     let out_rate = stream.output_rate();
     let stream_info = stream.info().clone();
-    let mut resampler = StereoResampler::new(info.sample_rate, out_rate);
+    let mut resampler = StereoResampler::new(dsp_rate, out_rate);
     if let Ok(mut s) = shared.snapshot.lock() {
         s.active_stream = Some(stream_info.clone());
         s.last_error = fallback_msg;
         s.signal_path = build_pcm_signal_path(
             &info.codec_name,
             info.sample_rate,
+            dsp_rate,
             info.bits_per_sample,
+            info.is_lossy,
             init_dsp,
             &stream_info,
         );
@@ -734,6 +830,7 @@ fn play_pcm_track(
     }
 
     let mut decoded = Vec::with_capacity(8192);
+    let mut dsp_buf: Vec<f32> = Vec::with_capacity(16384);
     let mut pending_f32: Vec<f32> = Vec::with_capacity(32768);
     let mut frames_played = 0u64;
     let mut base_ms = start_ms;
@@ -745,12 +842,26 @@ fn play_pcm_track(
         }
         let latest_dsp = *shared.dsp_settings.lock().unwrap();
         if latest_dsp != dsp.settings() {
+            if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_dsp) != dsp_rate {
+                let cur_pos = clamp_pos(
+                    base_ms + (frames_played * 1000) / out_rate.max(1) as u64,
+                    info.duration_ms,
+                );
+                *pending_play = Some(PlayRequest {
+                    path: path.clone(),
+                    start_ms: cur_pos,
+                    start_paused: shared.pause_flag.load(Ordering::Acquire),
+                });
+                break;
+            }
             dsp.apply_settings(latest_dsp);
             if let Ok(mut s) = shared.snapshot.lock() {
                 s.signal_path = build_pcm_signal_path(
                     &info.codec_name,
                     info.sample_rate,
+                    dsp_rate,
                     info.bits_per_sample,
+                    info.is_lossy,
                     latest_dsp,
                     &stream_info,
                 );
@@ -759,6 +870,7 @@ fn play_pcm_track(
         let seek = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
         if seek != u64::MAX {
             let _ = decoder.seek_ms(seek);
+            pre_upsampler.reset();
             dsp.reset();
             resampler.reset();
             pending_f32.clear();
@@ -776,9 +888,23 @@ fn play_pcm_track(
                 if drain_stop_or_play_cmds(rx, pending_play, shared) {
                     break;
                 }
+                let latest_p = *shared.dsp_settings.lock().unwrap();
+                if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_p) != dsp_rate {
+                    let cur_pos = clamp_pos(
+                        base_ms + (frames_played * 1000) / out_rate.max(1) as u64,
+                        info.duration_ms,
+                    );
+                    *pending_play = Some(PlayRequest {
+                        path: path.clone(),
+                        start_ms: cur_pos,
+                        start_paused: true,
+                    });
+                    break;
+                }
                 let seek_p = shared.seek_target_ms.swap(u64::MAX, Ordering::SeqCst);
                 if seek_p != u64::MAX {
                     let _ = decoder.seek_ms(seek_p);
+                    pre_upsampler.reset();
                     dsp.reset();
                     resampler.reset();
                     pending_f32.clear();
@@ -789,6 +915,9 @@ fn play_pcm_track(
                     }
                 }
                 thread::sleep(Duration::from_millis(20));
+            }
+            if pending_play.is_some() {
+                break;
             }
             if !shared.stop_flag.load(Ordering::Acquire) && pending_play.is_none() {
                 let _ = stream.start();
@@ -812,17 +941,34 @@ fn play_pcm_track(
                 .map_err(|e| e.to_string())?
             {
                 eof = true;
+                dsp_buf.clear();
+                pre_upsampler.flush(&mut dsp_buf);
+                if !dsp_buf.is_empty() {
+                    let (pl, pr) = dsp.process_f32(&mut dsp_buf);
+                    if pl > peak_l {
+                        peak_l = pl;
+                    }
+                    if pr > peak_r {
+                        peak_r = pr;
+                    }
+                    resampler.process(&dsp_buf, &mut pending_f32);
+                }
                 resampler.flush(&mut pending_f32);
                 break;
             }
-            let (pl, pr) = dsp.process_f32(&mut decoded);
+            dsp_buf.clear();
+            pre_upsampler.process(&decoded, &mut dsp_buf);
+            if dsp_buf.is_empty() {
+                continue;
+            }
+            let (pl, pr) = dsp.process_f32(&mut dsp_buf);
             if pl > peak_l {
                 peak_l = pl;
             }
             if pr > peak_r {
                 peak_r = pr;
             }
-            resampler.process(&decoded, &mut pending_f32);
+            resampler.process(&dsp_buf, &mut pending_f32);
         }
 
         if pending_f32.is_empty() && eof {
@@ -880,7 +1026,7 @@ fn play_dsd_track(
     let want_bitperfect_dsd = want_native_asio || want_dop;
     let switched_for_dsp = want_bitperfect_dsd && dsp_requires_pcm(init_dsp);
 
-    // Mode 1: ASIO Native DSD (bypassed automatically when Vinyl / EQ DSP is enabled)
+    // Mode 1: ASIO Native DSD (bypassed automatically when active DSP requires PCM)
     if want_native_asio && !switched_for_dsp {
         if let Some(clsid) = out_cfg.device_id.as_deref() {
             let rb = HeapRb::<u8>::new(512 * 1024);
@@ -918,8 +1064,7 @@ fn play_dsd_track(
                         if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
-                        let cur_dsp = *shared.dsp_settings.lock().unwrap();
-                        if dsp_requires_pcm(cur_dsp) {
+                        if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
                             let cur_pos = clamp_pos(
                                 base_ms
                                     + (bytes_per_ch_played * 8 * 1000)
@@ -1044,7 +1189,7 @@ fn play_dsd_track(
         }
     }
 
-    // Mode 2: WASAPI Exclusive DoP (bypassed automatically when Vinyl / EQ DSP is enabled)
+    // Mode 2: WASAPI Exclusive DoP (bypassed automatically when active DSP requires PCM)
     if want_dop && !switched_for_dsp {
         match WasapiStream::open(
             out_cfg.device_id.as_deref(),
@@ -1079,8 +1224,7 @@ fn play_dsd_track(
                     if drain_stop_or_play_cmds(rx, pending_play, shared) {
                         break;
                     }
-                    let cur_dsp = *shared.dsp_settings.lock().unwrap();
-                    if dsp_requires_pcm(cur_dsp) {
+                    if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
                         let cur_pos = clamp_pos(
                             base_ms
                                 + (frames_played * 1000) / info.dop_sample_rate.max(1) as u64,
@@ -1201,10 +1345,11 @@ fn play_dsd_track(
         }
     }
 
-    // Mode 3: Software DSD->PCM FIR Decimation (clock-family matched + Analog Vinyl & 10-band EQ!)
+    // Mode 3: Software DSD->PCM FIR Decimation (clock-family matched + Analog Vinyl / EQ / HF Restore!)
     let target_pcm_rate = DsdToPcm::recommended_pcm_rate(info.dsd_sample_rate);
     let mut decimator = DsdToPcm::new(info.dsd_sample_rate, target_pcm_rate);
     let mut dsp = DspChain::new(target_pcm_rate);
+    dsp.set_source_is_lossy(false);
     dsp.apply_settings(init_dsp);
 
     let dsp_auto_note = if switched_for_dsp {
@@ -1213,7 +1358,7 @@ fn play_dsd_track(
         None
     };
 
-    // Mode 3a: ASIO PCM output when user chose ASIO backend (so USB ASIO DAC gets DSD->PCM + Vinyl!)
+    // Mode 3a: ASIO PCM output when user chose ASIO backend
     if out_cfg.backend == OutputBackend::Asio {
         if let Some(clsid) = out_cfg.device_id.as_deref() {
             let rb = HeapRb::<f32>::new((target_pcm_rate as usize / 2).max(16384) * 2);
@@ -1398,14 +1543,9 @@ fn play_dsd_track(
         out_cfg.device_id.as_deref()
     };
     let want_excl = out_cfg.backend == OutputBackend::WasapiExclusive;
-    let mut stream = WasapiStream::open(
-        wasapi_dev_id,
-        target_pcm_rate,
-        want_excl,
-        false,
-    )
-    .or_else(|_| WasapiStream::open(wasapi_dev_id, target_pcm_rate, false, false))
-    .map_err(|e| e.to_string())?;
+    let mut stream = WasapiStream::open(wasapi_dev_id, target_pcm_rate, want_excl, false)
+        .or_else(|_| WasapiStream::open(wasapi_dev_id, target_pcm_rate, false, false))
+        .map_err(|e| e.to_string())?;
     let out_rate = stream.output_rate();
     let stream_info = stream.info().clone();
     let mut resampler = StereoResampler::new(target_pcm_rate, out_rate);

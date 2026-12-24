@@ -3,7 +3,17 @@
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{
+    CodecType, Decoder, DecoderOptions, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_NULL,
+    CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE,
+    CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_MULAW, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16BE_PLANAR,
+    CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S16LE_PLANAR, CODEC_TYPE_PCM_S24BE,
+    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32BE_PLANAR,
+    CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_S32LE_PLANAR, CODEC_TYPE_PCM_S8,
+    CODEC_TYPE_PCM_S8_PLANAR, CODEC_TYPE_PCM_U16BE, CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U24BE,
+    CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U32BE, CODEC_TYPE_PCM_U32LE, CODEC_TYPE_PCM_U8,
+    CODEC_TYPE_PCM_U8_PLANAR,
+};
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
@@ -29,6 +39,41 @@ pub struct PcmInfo {
     pub bits_per_sample: u16,
     pub duration_ms: u64,
     pub codec_name: String,
+    pub is_lossy: bool,
+}
+
+fn is_lossless_codec(codec: CodecType) -> bool {
+    matches!(
+        codec,
+        CODEC_TYPE_FLAC
+            | CODEC_TYPE_ALAC
+            | CODEC_TYPE_PCM_S32LE
+            | CODEC_TYPE_PCM_S32BE
+            | CODEC_TYPE_PCM_S24LE
+            | CODEC_TYPE_PCM_S24BE
+            | CODEC_TYPE_PCM_S16LE
+            | CODEC_TYPE_PCM_S16BE
+            | CODEC_TYPE_PCM_S8
+            | CODEC_TYPE_PCM_U32LE
+            | CODEC_TYPE_PCM_U32BE
+            | CODEC_TYPE_PCM_U24LE
+            | CODEC_TYPE_PCM_U24BE
+            | CODEC_TYPE_PCM_U16LE
+            | CODEC_TYPE_PCM_U16BE
+            | CODEC_TYPE_PCM_U8
+            | CODEC_TYPE_PCM_F32LE
+            | CODEC_TYPE_PCM_F32BE
+            | CODEC_TYPE_PCM_F64LE
+            | CODEC_TYPE_PCM_F64BE
+            | CODEC_TYPE_PCM_S32LE_PLANAR
+            | CODEC_TYPE_PCM_S32BE_PLANAR
+            | CODEC_TYPE_PCM_S16LE_PLANAR
+            | CODEC_TYPE_PCM_S16BE_PLANAR
+            | CODEC_TYPE_PCM_S8_PLANAR
+            | CODEC_TYPE_PCM_U8_PLANAR
+            | CODEC_TYPE_PCM_MULAW
+            | CODEC_TYPE_PCM_ALAW
+    )
 }
 
 pub struct PcmDecoder {
@@ -84,6 +129,8 @@ impl PcmDecoder {
             .unwrap_or("PCM")
             .to_ascii_uppercase();
 
+        let is_lossy = !is_lossless_codec(params.codec);
+
         let decoder = symphonia::default::get_codecs()
             .make(params, &DecoderOptions::default())?;
 
@@ -97,6 +144,7 @@ impl PcmDecoder {
                 bits_per_sample,
                 duration_ms,
                 codec_name,
+                is_lossy,
             },
             sample_buf: None,
         })

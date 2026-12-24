@@ -201,7 +201,9 @@ mod tests {
         let mut out = Vec::new();
         dec.convert(&l, &r, &mut out);
         let max_l = out
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|f| f[0].abs())
             .fold(0.0_f32, f32::max);
         assert!(

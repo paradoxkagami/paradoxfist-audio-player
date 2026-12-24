@@ -502,14 +502,18 @@ fn decode_id3_string(payload: &[u8]) -> String {
             // UTF-16 with BOM
             if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
                 let u16s: Vec<u16> = body[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
                     .collect();
                 String::from_utf16_lossy(&u16s)
             } else if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
                 let u16s: Vec<u16> = body[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_be_bytes(c))
                     .collect();
                 String::from_utf16_lossy(&u16s)
             } else {
@@ -518,8 +522,10 @@ fn decode_id3_string(payload: &[u8]) -> String {
         }
         2 => {
             let u16s: Vec<u16> = body
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
                 .collect();
             String::from_utf16_lossy(&u16s)
         }

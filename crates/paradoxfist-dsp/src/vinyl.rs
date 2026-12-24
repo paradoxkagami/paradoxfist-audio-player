@@ -149,8 +149,10 @@ fn decode_stream(enc: &[u8], seed: u32) -> Vec<u8> {
 
 fn decode_f32_vec(enc: &[u8], seed: u32) -> Vec<f32> {
     let raw = decode_stream(enc, seed);
-    raw.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -624,7 +626,7 @@ impl VinylDsp {
         let wf_len = self.stylus_wf.len();
         let delay_len = self.vib_delay_l.len();
 
-        for frame in pcm.chunks_exact_mut(2) {
+        for frame in pcm.as_chunks_mut::<2>().0 {
             let mut out_l = frame[0];
             let mut out_r = frame[1];
 
@@ -797,7 +799,7 @@ mod tests {
         let mut buf = vec![0.0_f32; 2000];
         dsp.process_f32(&mut buf);
         let mut energy = 0.0_f32;
-        for frame in buf.chunks_exact(2) {
+        for frame in buf.as_chunks::<2>().0 {
             assert!((frame[0] + frame[1]).abs() < 1e-7);
             energy += frame[0].abs();
         }

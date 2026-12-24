@@ -1,15 +1,19 @@
 pub mod dither;
 pub mod dsd_to_pcm;
 pub mod eq10;
+pub mod hf_restore;
 pub mod vinyl;
 
 use eq10::{Eq10Config, Equalizer10};
+use hf_restore::{HfRestoreConfig, HfRestoreDsp};
 use serde::{Deserialize, Serialize};
 use vinyl::{VinylDsp, VinylIntensity, VinylMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DspSettings {
     pub direct_source: bool,
+    #[serde(default)]
+    pub hf_restore: HfRestoreConfig,
     pub vinyl_enabled: bool,
     pub vinyl_mode: VinylMode,
     #[serde(default)]
@@ -23,6 +27,7 @@ impl Default for DspSettings {
     fn default() -> Self {
         Self {
             direct_source: false,
+            hf_restore: HfRestoreConfig::default(),
             vinyl_enabled: false,
             vinyl_mode: VinylMode::Standard,
             vinyl_intensity: VinylIntensity::default(),
@@ -34,6 +39,7 @@ impl Default for DspSettings {
 
 pub struct DspChain {
     settings: DspSettings,
+    hf_restore: HfRestoreDsp,
     vinyl: VinylDsp,
     eq: Equalizer10,
 }
@@ -42,23 +48,39 @@ impl DspChain {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             settings: DspSettings::default(),
+            hf_restore: HfRestoreDsp::new(sample_rate),
             vinyl: VinylDsp::new(sample_rate),
             eq: Equalizer10::new(sample_rate),
         }
     }
 
     pub fn configure(&mut self, sample_rate: u32) {
+        self.hf_restore.configure(sample_rate);
         self.vinyl.configure(sample_rate);
         self.eq.configure(sample_rate);
     }
 
     pub fn reset(&mut self) {
+        self.hf_restore.reset();
         self.vinyl.reset();
         self.eq.reset();
     }
 
+    pub fn set_source_is_lossy(&mut self, is_lossy: bool) {
+        self.hf_restore.set_source_is_lossy(is_lossy);
+    }
+
+    pub fn hf_restore_active(&self) -> bool {
+        !self.settings.direct_source && self.hf_restore.is_active()
+    }
+
     pub fn apply_settings(&mut self, s: DspSettings) {
         self.settings = s;
+        let mut hf_cfg = s.hf_restore;
+        if s.direct_source {
+            hf_cfg.enabled = false;
+        }
+        self.hf_restore.set_config(hf_cfg);
         self.vinyl.set_enabled(!s.direct_source && s.vinyl_enabled);
         self.vinyl.set_mode(s.vinyl_mode);
         self.vinyl.set_intensity(s.vinyl_intensity);
@@ -77,6 +99,7 @@ impl DspChain {
     /// Intermediate DSP stages run unclipped in floating point; final clamping happens once after volume.
     pub fn process_f32(&mut self, pcm: &mut [f32]) -> (f32, f32) {
         if !self.settings.direct_source {
+            self.hf_restore.process_f32(pcm);
             self.vinyl.process_f32(pcm);
             self.eq.process_f32(pcm);
             let vol = self.settings.volume.clamp(0.0, 1.0);
@@ -91,7 +114,8 @@ impl DspChain {
         }
         let mut peak_l = 0.0_f32;
         let mut peak_r = 0.0_f32;
-        for frame in pcm.chunks_exact(2) {
+        let (frames_slice, _) = pcm.as_chunks::<2>();
+        for frame in frames_slice {
             let l = frame[0].abs();
             let r = frame[1].abs();
             if l > peak_l {
@@ -102,5 +126,45 @@ impl DspChain {
             }
         }
         (peak_l.min(1.0), peak_r.min(1.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsp_settings_deserializes_without_hf_restore_field() {
+        let legacy_json = r#"{
+            "direct_source": false,
+            "vinyl_enabled": true,
+            "vinyl_mode": "Standard",
+            "eq": { "enabled": false, "gains_db": [0,0,0,0,0,0,0,0,0,0], "auto_preamp": true },
+            "volume": 0.9
+        }"#;
+        let parsed: DspSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.hf_restore.enabled);
+        assert!(parsed.hf_restore.auto_lossy_only);
+        assert!(!parsed.hf_restore.upsample_2x);
+        assert_eq!(parsed.vinyl_intensity, VinylIntensity::Warm);
+    }
+
+    #[test]
+    fn dsp_chain_respects_direct_source_and_lossy_flag() {
+        let mut chain = DspChain::new(48_000);
+        let mut s = DspSettings::default();
+        s.hf_restore.enabled = true;
+        s.hf_restore.auto_lossy_only = true;
+        chain.apply_settings(s);
+
+        chain.set_source_is_lossy(false);
+        assert!(!chain.hf_restore_active());
+
+        chain.set_source_is_lossy(true);
+        assert!(chain.hf_restore_active());
+
+        s.direct_source = true;
+        chain.apply_settings(s);
+        assert!(!chain.hf_restore_active());
     }
 }

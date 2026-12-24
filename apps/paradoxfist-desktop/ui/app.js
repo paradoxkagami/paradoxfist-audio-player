@@ -21,13 +21,19 @@ let repeatOn = true;
 let devicesCache = [];
 
 const VINYL_INTENSITY_LABEL = {
-  Reference: "原厂",
+  Reference: "参考",
   Warm: "温润",
   Classic: "浓郁",
 };
 
 let dspState = {
   direct_source: false,
+  hf_restore: {
+    enabled: false,
+    strength: "Standard",
+    auto_lossy_only: true,
+    upsample_2x: false,
+  },
   vinyl_enabled: false,
   vinyl_mode: "Standard",
   vinyl_intensity: "Warm",
@@ -327,21 +333,26 @@ function syncEqSlidersUI() {
 }
 
 async function pushDspSettings() {
-  syncDspControlsUI();
   try {
     await invoke("set_dsp_settings", { settings: dspState });
+    syncDspControlsUI();
   } catch (e) {
-    console.error("set_dsp_settings failed:", e);
-    const toast = document.getElementById("error-toast");
-    if (toast) toast.textContent = String(e);
+    console.error(e);
   }
 }
 
 function syncDspControlsUI() {
   document.getElementById("chk-direct").checked = dspState.direct_source;
+  document.getElementById("chk-hf").checked = dspState.hf_restore.enabled;
+  document.getElementById("chk-hf-auto-lossy").checked = dspState.hf_restore.auto_lossy_only;
+  document.getElementById("chk-hf-upsample").checked = Boolean(dspState.hf_restore.upsample_2x);
   document.getElementById("chk-vinyl").checked = dspState.vinyl_enabled;
   document.getElementById("chk-eq").checked = dspState.eq.enabled;
   document.getElementById("chk-auto-preamp").checked = dspState.eq.auto_preamp;
+
+  document.querySelectorAll("#hf-modes .mode-card").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.strength === dspState.hf_restore.strength);
+  });
 
   document.querySelectorAll("#vinyl-modes .mode-card").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === dspState.vinyl_mode);
@@ -354,6 +365,12 @@ function syncDspControlsUI() {
   const qDirect = document.getElementById("quick-direct");
   qDirect.classList.toggle("on", dspState.direct_source);
   qDirect.textContent = dspState.direct_source ? "源码直通 ON" : "源码直通 OFF";
+
+  const qHf = document.getElementById("quick-hf");
+  const hfActive = dspState.hf_restore.enabled && !dspState.direct_source;
+  qHf.classList.toggle("on", hfActive);
+  const upTag = dspState.hf_restore.upsample_2x ? " 2×" : "";
+  qHf.textContent = hfActive ? `高频修复 · ${dspState.hf_restore.strength}${upTag}` : "高频修复 OFF";
 
   const qVinyl = document.getElementById("quick-vinyl");
   const vinylActive = dspState.vinyl_enabled && !dspState.direct_source;
@@ -1233,6 +1250,11 @@ async function bootstrap() {
     dspState.direct_source = !dspState.direct_source;
     pushDspSettings();
   });
+  document.getElementById("quick-hf").addEventListener("click", () => {
+    dspState.direct_source = false;
+    dspState.hf_restore.enabled = !dspState.hf_restore.enabled;
+    pushDspSettings();
+  });
   document.getElementById("quick-vinyl").addEventListener("click", () => {
     dspState.direct_source = false;
     dspState.vinyl_enabled = !dspState.vinyl_enabled;
@@ -1248,6 +1270,31 @@ async function bootstrap() {
   document.getElementById("chk-direct").addEventListener("change", (e) => {
     dspState.direct_source = e.target.checked;
     pushDspSettings();
+  });
+  document.getElementById("chk-hf").addEventListener("change", (e) => {
+    dspState.hf_restore.enabled = e.target.checked;
+    if (e.target.checked) dspState.direct_source = false;
+    pushDspSettings();
+  });
+  document.getElementById("chk-hf-auto-lossy").addEventListener("change", (e) => {
+    dspState.hf_restore.auto_lossy_only = e.target.checked;
+    pushDspSettings();
+  });
+  document.getElementById("chk-hf-upsample").addEventListener("change", (e) => {
+    dspState.hf_restore.upsample_2x = e.target.checked;
+    if (e.target.checked) {
+      dspState.hf_restore.enabled = true;
+      dspState.direct_source = false;
+    }
+    pushDspSettings();
+  });
+  document.querySelectorAll("#hf-modes .mode-card").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      dspState.hf_restore.strength = btn.dataset.strength;
+      dspState.hf_restore.enabled = true;
+      dspState.direct_source = false;
+      pushDspSettings();
+    });
   });
   document.getElementById("chk-vinyl").addEventListener("change", (e) => {
     dspState.vinyl_enabled = e.target.checked;
@@ -1377,6 +1424,7 @@ async function bootstrap() {
     dspState = {
       ...dspState,
       ...initSnap.dsp,
+      hf_restore: { ...dspState.hf_restore, ...(initSnap.dsp.hf_restore || {}) },
       eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
     };
   }
