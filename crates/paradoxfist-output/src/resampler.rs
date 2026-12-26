@@ -11,6 +11,8 @@ pub struct StereoResampler {
     in_l: Vec<f32>,
     in_r: Vec<f32>,
     out_buf: Vec<Vec<f32>>,
+    frames_fed: u64,
+    frames_emitted: u64,
 }
 
 impl StereoResampler {
@@ -24,6 +26,8 @@ impl StereoResampler {
                 in_l: Vec::new(),
                 in_r: Vec::new(),
                 out_buf: Vec::new(),
+                frames_fed: 0,
+                frames_emitted: 0,
             };
         }
         let chunk_size = 1024usize;
@@ -47,6 +51,8 @@ impl StereoResampler {
             in_l: Vec::with_capacity(chunk_size * 2),
             in_r: Vec::with_capacity(chunk_size * 2),
             out_buf,
+            frames_fed: 0,
+            frames_emitted: 0,
         }
     }
 
@@ -57,6 +63,8 @@ impl StereoResampler {
     pub fn reset(&mut self) {
         self.in_l.clear();
         self.in_r.clear();
+        self.frames_fed = 0;
+        self.frames_emitted = 0;
         if let Some(r) = self.resampler.as_mut() {
             r.reset();
         }
@@ -69,6 +77,11 @@ impl StereoResampler {
             out.extend_from_slice(interleaved_in);
             return;
         };
+        let in_frames = interleaved_in.len() / 2;
+        if in_frames == 0 {
+            return;
+        }
+        self.frames_fed += in_frames as u64;
         for frame in interleaved_in.as_chunks::<2>().0 {
             self.in_l.push(frame[0]);
             self.in_r.push(frame[1]);
@@ -87,35 +100,59 @@ impl StereoResampler {
                     out.push(self.out_buf[0][i]);
                     out.push(self.out_buf[1][i]);
                 }
+                self.frames_emitted += produced as u64;
             }
             self.in_l.drain(..needed);
             self.in_r.drain(..needed);
         }
     }
 
-    /// Flushes trailing buffered frames at EOF with zero padding.
+    /// Flushes trailing buffered frames AND drains `FftFixedIn`'s internal overlap-add
+    /// `output_delay()` frames at EOF so track endings are never truncated.
     pub fn flush(&mut self, out: &mut Vec<f32>) {
         let Some(resampler) = self.resampler.as_mut() else {
             return;
         };
-        if self.in_l.is_empty() {
+        if self.frames_fed == 0 && self.in_l.is_empty() {
             return;
         }
-        let needed = resampler.input_frames_next();
-        self.in_l.resize(needed, 0.0);
-        self.in_r.resize(needed, 0.0);
-        let waves_in = [&self.in_l[..needed], &self.in_r[..needed]];
-        if let Ok((_used, produced)) =
-            resampler.process_into_buffer(&waves_in, &mut self.out_buf, None)
-        {
-            out.reserve(produced * 2);
-            for i in 0..produced {
-                out.push(self.out_buf[0][i]);
-                out.push(self.out_buf[1][i]);
+        let expected_total = ((self.frames_fed as f64) * (self.out_rate as f64)
+            / (self.in_rate as f64))
+            .ceil() as u64
+            + resampler.output_delay() as u64;
+
+        let mut guard = 0usize;
+        while self.frames_emitted < expected_total && guard < 16 {
+            let needed = resampler.input_frames_next();
+            self.in_l.resize(needed, 0.0);
+            self.in_r.resize(needed, 0.0);
+            let waves_in = [&self.in_l[..needed], &self.in_r[..needed]];
+            if let Ok((_used, produced)) =
+                resampler.process_into_buffer(&waves_in, &mut self.out_buf, None)
+            {
+                let remaining = (expected_total - self.frames_emitted) as usize;
+                let emit = produced.min(remaining);
+                out.reserve(emit * 2);
+                for i in 0..emit {
+                    out.push(self.out_buf[0][i]);
+                    out.push(self.out_buf[1][i]);
+                }
+                self.frames_emitted += emit as u64;
+                if produced == 0 {
+                    break;
+                }
+            } else {
+                break;
             }
+            self.in_l.clear();
+            self.in_r.clear();
+            guard += 1;
         }
         self.in_l.clear();
         self.in_r.clear();
+        self.frames_fed = 0;
+        self.frames_emitted = 0;
+        resampler.reset();
     }
 
     pub fn rates(&self) -> (u32, u32) {
@@ -147,5 +184,24 @@ mod tests {
         let mid = &output[output.len() / 2..];
         let peak = mid.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
         assert!(peak < 0.01, "expected ultrasonic attenuation, got peak={}", peak);
+    }
+
+    #[test]
+    fn flush_drains_internal_fft_delay_even_on_exact_chunk_boundary() {
+        let mut rs = StereoResampler::new(44_100, 48_000);
+        let frames = 4096usize;
+        let mut input = vec![0.0_f32; frames * 2];
+        input[(frames - 8) * 2] = 0.9;
+        input[(frames - 8) * 2 + 1] = 0.9;
+        let mut out = Vec::new();
+        rs.process(&input, &mut out);
+        let pre_flush_len = out.len();
+        rs.flush(&mut out);
+        assert!(out.len() > pre_flush_len);
+        let tail_peak = out[pre_flush_len..]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(tail_peak > 0.2, "tail impulse lost: {tail_peak}");
     }
 }

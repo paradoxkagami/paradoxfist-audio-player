@@ -91,6 +91,7 @@ struct SharedState {
     output_cfg: Mutex<OutputConfig>,
     tube_pending_bank: Mutex<Option<Option<PreparedNamTube>>>,
     tube_gen: AtomicU64,
+    tube_load_seq: AtomicU64,
     stop_flag: AtomicBool,
     pause_flag: AtomicBool,
     shutdown_flag: AtomicBool,
@@ -109,24 +110,7 @@ impl PlayerEngine {
         let initial_out = Self::detect_preferred_output();
         let initial_dsp = DspSettings::default();
         let tube_models = scan_nam_dirs(&default_nam_search_dirs());
-        let mut init_tube_bank: Option<PreparedNamTube> = None;
-        let mut init_tube_model: Option<NamModelInfo> = None;
-        let mut init_tube_status = "idle".to_string();
-        let mut init_tube_err: Option<String> = None;
-        if let Some(first) = tube_models.first() {
-            match PreparedNamTube::load_from_file(std::path::Path::new(&first.path)) {
-                Ok(bank) => {
-                    init_tube_model = Some(bank.info.clone());
-                    init_tube_bank = Some(bank);
-                    init_tube_status = "ready".to_string();
-                }
-                Err(e) => {
-                    init_tube_status = "error".to_string();
-                    init_tube_err = Some(e);
-                }
-            }
-        }
-        let init_tube_gen = if init_tube_bank.is_some() { 1 } else { 0 };
+        let first_nam_path = tube_models.first().map(|m| PathBuf::from(&m.path));
         let shared = Arc::new(SharedState {
             snapshot: Mutex::new(PlaybackSnapshot {
                 state: PlayState::Stopped,
@@ -141,18 +125,23 @@ impl PlayerEngine {
                 dsp: initial_dsp,
                 output_cfg: initial_out.clone(),
                 tube_models,
-                tube_active_model: init_tube_model,
+                tube_active_model: None,
                 tube_active_label: "Off".into(),
-                tube_status: init_tube_status,
-                tube_error: init_tube_err,
+                tube_status: if first_nam_path.is_some() {
+                    "loading".into()
+                } else {
+                    "idle".into()
+                },
+                tube_error: None,
                 last_error: None,
                 track_ended_seq: 0,
             }),
             cover_data_uri: Mutex::new(None),
             dsp_settings: Mutex::new(initial_dsp),
             output_cfg: Mutex::new(initial_out),
-            tube_pending_bank: Mutex::new(init_tube_bank.map(Some)),
-            tube_gen: AtomicU64::new(init_tube_gen),
+            tube_pending_bank: Mutex::new(None),
+            tube_gen: AtomicU64::new(0),
+            tube_load_seq: AtomicU64::new(0),
             stop_flag: AtomicBool::new(false),
             pause_flag: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
@@ -166,6 +155,16 @@ impl PlayerEngine {
             .name("paradoxfist-audio-engine".into())
             .spawn(move || engine_loop(rx, worker_shared))
             .expect("failed to spawn audio engine thread");
+
+        if let Some(path) = first_nam_path {
+            let bg_shared = Arc::clone(&shared);
+            let bg_tx = tx.clone();
+            let _ = thread::Builder::new()
+                .name("paradoxfist-nam-preload".into())
+                .spawn(move || {
+                    let _ = load_nam_model_into_shared(&bg_shared, &bg_tx, path);
+                });
+        }
 
         Self {
             tx,
@@ -309,40 +308,7 @@ impl PlayerEngine {
     }
 
     pub fn load_nam_model_from_path(&self, path: PathBuf) -> Result<NamModelInfo, String> {
-        if let Ok(mut s) = self.shared.snapshot.lock() {
-            s.tube_status = "loading".into();
-            s.tube_error = None;
-        }
-        match PreparedNamTube::load_from_file(&path) {
-            Ok(bank) => {
-                let info = bank.info.clone();
-                if let Ok(mut slot) = self.shared.tube_pending_bank.lock() {
-                    *slot = Some(Some(bank));
-                }
-                self.shared.tube_gen.fetch_add(1, Ordering::Release);
-                if let Ok(mut s) = self.shared.snapshot.lock() {
-                    if !s
-                        .tube_models
-                        .iter()
-                        .any(|m| m.path.eq_ignore_ascii_case(&info.path))
-                    {
-                        s.tube_models.push(info.clone());
-                    }
-                    s.tube_active_model = Some(info.clone());
-                    s.tube_status = "ready".into();
-                    s.tube_error = None;
-                }
-                let _ = self.tx.send(EngineCmd::Wake);
-                Ok(info)
-            }
-            Err(e) => {
-                if let Ok(mut s) = self.shared.snapshot.lock() {
-                    s.tube_status = "error".into();
-                    s.tube_error = Some(e.clone());
-                }
-                Err(e)
-            }
-        }
+        load_nam_model_into_shared(&self.shared, &self.tx, path)
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -373,8 +339,68 @@ impl PlayerEngine {
     }
 }
 
+fn load_nam_model_into_shared(
+    shared: &Arc<SharedState>,
+    tx: &Sender<EngineCmd>,
+    path: PathBuf,
+) -> Result<NamModelInfo, String> {
+    let req_id = shared.tube_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut s) = shared.snapshot.lock() {
+        s.tube_status = "loading".into();
+        s.tube_error = None;
+    }
+    match PreparedNamTube::load_from_file(&path) {
+        Ok(bank) => {
+            let info = bank.info.clone();
+            if shared.tube_load_seq.load(Ordering::Acquire) != req_id {
+                return Ok(info);
+            }
+            if let Ok(mut slot) = shared.tube_pending_bank.lock() {
+                if shared.tube_load_seq.load(Ordering::Acquire) != req_id {
+                    return Ok(info);
+                }
+                *slot = Some(Some(bank));
+            }
+            shared.tube_gen.fetch_add(1, Ordering::Release);
+            if let Ok(mut s) = shared.snapshot.lock() {
+                if shared.tube_load_seq.load(Ordering::Acquire) == req_id {
+                    if !s
+                        .tube_models
+                        .iter()
+                        .any(|m| m.path.eq_ignore_ascii_case(&info.path))
+                    {
+                        s.tube_models.push(info.clone());
+                    }
+                    s.tube_active_model = Some(info.clone());
+                    s.tube_status = "ready".into();
+                    s.tube_error = None;
+                }
+            }
+            let _ = tx.send(EngineCmd::Wake);
+            Ok(info)
+        }
+        Err(e) => {
+            if shared.tube_load_seq.load(Ordering::Acquire) == req_id {
+                if let Ok(mut s) = shared.snapshot.lock() {
+                    if shared.tube_load_seq.load(Ordering::Acquire) == req_id {
+                        s.tube_status = "error".into();
+                        s.tube_error = Some(e.clone());
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
 fn default_nam_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Ok(env_dir) = std::env::var("PARADOXFIST_NAM_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             dirs.push(dir.join("nam"));
@@ -763,21 +789,62 @@ fn play_pcm_track(
     dsp.apply_settings(init_dsp);
     let mut tube_label = dsp.tube_active_label();
 
-    // Branch 1: ASIO PCM output
+    // Branch 1: ASIO PCM output (with automatic 2x -> 1x sample-rate fallback if hardware rejects 2x)
     if out_cfg.backend == OutputBackend::Asio {
         if let Some(clsid) = out_cfg.device_id.as_deref() {
-            let rb = HeapRb::<f32>::new((dsp_rate as usize / 2).max(16384) * 2);
-            let (mut prod, cons) = rb.split();
-            let asio = AsioStream::open(
-                clsid,
-                &out_cfg.device_name,
-                dsp_rate,
-                false,
-                false,
-                Some(cons),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+            let rate_ladder = if dsp_rate > info.sample_rate {
+                vec![dsp_rate, info.sample_rate]
+            } else {
+                vec![info.sample_rate]
+            };
+            let mut opened_asio: Option<(AsioStream, ringbuf::HeapProd<f32>, u32)> = None;
+            let mut failed_rates: Vec<u32> = Vec::new();
+            let mut last_err = String::new();
+            for &try_rate in &rate_ladder {
+                let rb = HeapRb::<f32>::new((try_rate as usize / 2).max(16384) * 2);
+                let (prod, cons) = rb.split();
+                match AsioStream::open(
+                    clsid,
+                    &out_cfg.device_name,
+                    try_rate,
+                    false,
+                    false,
+                    Some(cons),
+                    None,
+                ) {
+                    Ok(stream) => {
+                        opened_asio = Some((stream, prod, try_rate));
+                        break;
+                    }
+                    Err(e) => {
+                        failed_rates.push(try_rate);
+                        last_err = e.to_string();
+                        if try_rate != info.sample_rate {
+                            log::info!(
+                                "ASIO rate {} Hz unsupported ({}), falling back to {} Hz",
+                                try_rate,
+                                last_err,
+                                info.sample_rate
+                            );
+                        }
+                    }
+                }
+            }
+            let (asio, mut prod, actual_dsp_rate) = opened_asio.ok_or(last_err)?;
+            if actual_dsp_rate != dsp_rate {
+                pre_upsampler = StereoResampler::new(info.sample_rate, actual_dsp_rate);
+                dsp.configure(actual_dsp_rate);
+                tube_label = dsp.tube_active_label();
+            }
+            let rate_needs_reopen = |next_desired: u32, failed: &[u32]| -> bool {
+                let expected = if next_desired > info.sample_rate && !failed.contains(&next_desired)
+                {
+                    next_desired
+                } else {
+                    info.sample_rate
+                };
+                expected != actual_dsp_rate
+            };
             if req.start_paused {
                 asio.set_paused(true);
             }
@@ -788,7 +855,7 @@ fn play_pcm_track(
                 s.signal_path = build_pcm_signal_path(
                     &info.codec_name,
                     info.sample_rate,
-                    dsp_rate,
+                    actual_dsp_rate,
                     info.bits_per_sample,
                     info.is_lossy,
                     init_dsp,
@@ -810,11 +877,13 @@ fn play_pcm_track(
                 let tube_swapped = sync_tube_bank_into_chain(shared, &mut dsp, applied_tube_gen);
                 let latest_dsp = *shared.dsp_settings.lock().unwrap();
                 if latest_dsp != dsp.settings() || tube_swapped {
-                    if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_dsp)
-                        != dsp_rate
-                    {
+                    let next_desired =
+                        effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_dsp);
+                    if rate_needs_reopen(next_desired, &failed_rates) {
+                        let played_frames =
+                            frames_played.saturating_sub((prod.occupied_len() / 2) as u64);
                         let cur_pos = clamp_pos(
-                            base_ms + (frames_played * 1000) / dsp_rate.max(1) as u64,
+                            base_ms + (played_frames * 1000) / actual_dsp_rate.max(1) as u64,
                             info.duration_ms,
                         );
                         *pending_play = Some(PlayRequest {
@@ -831,7 +900,7 @@ fn play_pcm_track(
                         s.signal_path = build_pcm_signal_path(
                             &info.codec_name,
                             info.sample_rate,
-                            dsp_rate,
+                            actual_dsp_rate,
                             info.bits_per_sample,
                             info.is_lossy,
                             latest_dsp,
@@ -861,11 +930,13 @@ fn play_pcm_track(
                             break;
                         }
                         let latest_p = *shared.dsp_settings.lock().unwrap();
-                        if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_p)
-                            != dsp_rate
-                        {
+                        let next_desired =
+                            effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_p);
+                        if rate_needs_reopen(next_desired, &failed_rates) {
+                            let played_frames =
+                                frames_played.saturating_sub((prod.occupied_len() / 2) as u64);
                             let cur_pos = clamp_pos(
-                                base_ms + (frames_played * 1000) / dsp_rate.max(1) as u64,
+                                base_ms + (played_frames * 1000) / actual_dsp_rate.max(1) as u64,
                                 info.duration_ms,
                             );
                             *pending_play = Some(PlayRequest {
@@ -889,7 +960,7 @@ fn play_pcm_track(
                         }
                         thread::sleep(Duration::from_millis(20));
                     }
-                    if pending_play.is_some() {
+                    if shared.stop_flag.load(Ordering::Acquire) || pending_play.is_some() {
                         break;
                     }
                     asio.set_paused(false);
@@ -904,6 +975,9 @@ fn play_pcm_track(
                     pre_upsampler.flush(&mut dsp_buf);
                     if !dsp_buf.is_empty() {
                         let _ = dsp.process_f32(&mut dsp_buf);
+                    }
+                    dsp.flush_tail(&mut dsp_buf);
+                    if !dsp_buf.is_empty() {
                         let mut offset = 0;
                         while offset < dsp_buf.len() && !shared.stop_flag.load(Ordering::Acquire) {
                             let pushed = prod.push_slice(&dsp_buf[offset..]);
@@ -935,7 +1009,9 @@ fn play_pcm_track(
                     }
                 }
                 frames_played += (offset / 2) as u64;
-                let pos_ms = base_ms + (frames_played * 1000) / dsp_rate.max(1) as u64;
+                let played_frames =
+                    frames_played.saturating_sub((prod.occupied_len() / 2) as u64);
+                let pos_ms = base_ms + (played_frames * 1000) / actual_dsp_rate.max(1) as u64;
                 if let Ok(mut s) = shared.snapshot.lock() {
                     s.position_ms = clamp_pos(pos_ms, info.duration_ms);
                     s.peak_l = pl;
@@ -1123,6 +1199,9 @@ fn play_pcm_track(
                     if pr > peak_r {
                         peak_r = pr;
                     }
+                }
+                dsp.flush_tail(&mut dsp_buf);
+                if !dsp_buf.is_empty() {
                     resampler.process(&dsp_buf, &mut pending_f32);
                 }
                 resampler.flush(&mut pending_f32);
@@ -1240,9 +1319,11 @@ fn play_dsd_track(
                             break;
                         }
                         if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                            let played_bytes = bytes_per_ch_played
+                                .saturating_sub((prod.occupied_len() / 2) as u64);
                             let cur_pos = clamp_pos(
                                 base_ms
-                                    + (bytes_per_ch_played * 8 * 1000)
+                                    + (played_bytes * 8 * 1000)
                                         / info.dsd_sample_rate.max(1) as u64,
                                 info.duration_ms,
                             );
@@ -1273,9 +1354,11 @@ fn play_dsd_track(
                                     break;
                                 }
                                 if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                                    let played_bytes = bytes_per_ch_played
+                                        .saturating_sub((prod.occupied_len() / 2) as u64);
                                     let cur_pos = clamp_pos(
                                         base_ms
-                                            + (bytes_per_ch_played * 8 * 1000)
+                                            + (played_bytes * 8 * 1000)
                                                 / info.dsd_sample_rate.max(1) as u64,
                                         info.duration_ms,
                                     );
@@ -1299,7 +1382,10 @@ fn play_dsd_track(
                                 }
                                 thread::sleep(Duration::from_millis(20));
                             }
-                            if dsp_switch || pending_play.is_some() {
+                            if dsp_switch
+                                || shared.stop_flag.load(Ordering::Acquire)
+                                || pending_play.is_some()
+                            {
                                 break;
                             }
                             asio.set_paused(false);
@@ -1333,8 +1419,10 @@ fn play_dsd_track(
                             }
                         }
                         bytes_per_ch_played += (off / 2) as u64;
+                        let played_bytes = bytes_per_ch_played
+                            .saturating_sub((prod.occupied_len() / 2) as u64);
                         let pos_ms = base_ms
-                            + (bytes_per_ch_played * 8 * 1000) / info.dsd_sample_rate.max(1) as u64;
+                            + (played_bytes * 8 * 1000) / info.dsd_sample_rate.max(1) as u64;
                         if let Ok(mut s) = shared.snapshot.lock() {
                             s.position_ms = clamp_pos(pos_ms, info.duration_ms);
                             s.peak_l = 0.65;
@@ -1595,9 +1683,11 @@ fn play_dsd_track(
                         let latest_dsp = *shared.dsp_settings.lock().unwrap();
                         if latest_dsp != dsp.settings() || tube_swapped {
                             if switched_for_dsp && !dsp_requires_pcm(latest_dsp) {
+                                let played_frames = frames_played
+                                    .saturating_sub((prod.occupied_len() / 2) as u64);
                                 let cur_pos = clamp_pos(
                                     base_ms
-                                        + (frames_played * 1000) / target_pcm_rate.max(1) as u64,
+                                        + (played_frames * 1000) / target_pcm_rate.max(1) as u64,
                                     info.duration_ms,
                                 );
                                 *pending_play = Some(PlayRequest {
@@ -1657,7 +1747,7 @@ fn play_dsd_track(
                                 }
                                 thread::sleep(Duration::from_millis(20));
                             }
-                            if pending_play.is_some() {
+                            if shared.stop_flag.load(Ordering::Acquire) || pending_play.is_some() {
                                 break;
                             }
                             asio.set_paused(false);
@@ -1668,6 +1758,20 @@ fn play_dsd_track(
                             .map_err(|e| e.to_string())?;
                         if n == 0 {
                             eof = true;
+                            pcm_chunk.clear();
+                            dsp.flush_tail(&mut pcm_chunk);
+                            if !pcm_chunk.is_empty() {
+                                let mut off = 0;
+                                while off < pcm_chunk.len()
+                                    && !shared.stop_flag.load(Ordering::Acquire)
+                                {
+                                    let p = prod.push_slice(&pcm_chunk[off..]);
+                                    off += p;
+                                    if p == 0 {
+                                        thread::sleep(Duration::from_millis(4));
+                                    }
+                                }
+                            }
                             break;
                         }
                         pcm_chunk.clear();
@@ -1692,8 +1796,10 @@ fn play_dsd_track(
                             }
                         }
                         frames_played += (off / 2) as u64;
+                        let played_frames =
+                            frames_played.saturating_sub((prod.occupied_len() / 2) as u64);
                         let pos_ms =
-                            base_ms + (frames_played * 1000) / target_pcm_rate.max(1) as u64;
+                            base_ms + (played_frames * 1000) / target_pcm_rate.max(1) as u64;
                         if let Ok(mut s) = shared.snapshot.lock() {
                             s.position_ms = clamp_pos(pos_ms, info.duration_ms);
                             s.peak_l = pl;
@@ -1864,6 +1970,11 @@ fn play_dsd_track(
                 .map_err(|e| e.to_string())?;
             if n == 0 {
                 eof = true;
+                pcm_chunk.clear();
+                dsp.flush_tail(&mut pcm_chunk);
+                if !pcm_chunk.is_empty() {
+                    resampler.process(&pcm_chunk, &mut pending_f32);
+                }
                 resampler.flush(&mut pending_f32);
                 break;
             }

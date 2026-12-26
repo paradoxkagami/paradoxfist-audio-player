@@ -8,7 +8,7 @@ use player::{OutputConfig, PlaybackSnapshot, PlayerEngine};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State};
@@ -21,7 +21,7 @@ use paradoxfist_library::TrackRecord;
 use paradoxfist_output::AudioDeviceInfo;
 
 struct AppState {
-    engine: PlayerEngine,
+    engine: Arc<PlayerEngine>,
     db: Mutex<LibraryDb>,
 }
 
@@ -285,7 +285,11 @@ async fn select_nam_model(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<NamModelInfo, String> {
-    state.engine.load_nam_model_from_path(PathBuf::from(path))
+    let engine = Arc::clone(&state.engine);
+    let p = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || engine.load_nam_model_from_path(p))
+        .await
+        .map_err(|e| format!("Failed to spawn NAM loader: {e}"))?
 }
 
 #[tauri::command]
@@ -293,18 +297,23 @@ async fn pick_nam_file(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<NamModelInfo>, String> {
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("Neural Amp Modeler (*.nam)", &["nam"])
-        .blocking_pick_file();
-    let Some(file) = picked else {
-        return Ok(None);
-    };
-    let path = file
-        .into_path()
-        .map_err(|e| format!("Invalid NAM path: {e}"))?;
-    state.engine.load_nam_model_from_path(path).map(Some)
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("Neural Amp Modeler (*.nam)", &["nam"])
+            .blocking_pick_file();
+        let Some(file) = picked else {
+            return Ok(None);
+        };
+        let path = file
+            .into_path()
+            .map_err(|e| format!("Invalid NAM path: {e}"))?;
+        engine.load_nam_model_from_path(path).map(Some)
+    })
+    .await
+    .map_err(|e| format!("Failed to pick NAM file: {e}"))?
 }
 
 #[tauri::command]
@@ -428,7 +437,7 @@ fn main() {
     env_logger::init();
     let db_path = resolve_db_path();
     let db = LibraryDb::open(&db_path).expect("failed to open library SQLite DB");
-    let engine = PlayerEngine::new();
+    let engine = Arc::new(PlayerEngine::new());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

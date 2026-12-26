@@ -161,6 +161,29 @@ impl DspChain {
         }
         (peak_l.min(1.0), peak_r.min(1.0))
     }
+
+    /// Drain buffered tail frames from stateful stages (such as NAM Tube's high-sample-rate
+    /// `RateBridge`) at EOF, applying downstream EQ/volume/clamping to the drained tail.
+    pub fn flush_tail(&mut self, out: &mut Vec<f32>) {
+        if self.settings.direct_source {
+            return;
+        }
+        let start = out.len();
+        self.tube.flush(out);
+        if out.len() > start {
+            let tail = &mut out[start..];
+            self.eq.process_f32(tail);
+            let vol = self.settings.volume.clamp(0.0, 1.0);
+            if (vol - 1.0).abs() > 1e-5 {
+                for s in tail.iter_mut() {
+                    *s *= vol;
+                }
+            }
+            for s in tail.iter_mut() {
+                *s = s.clamp(-1.0, 1.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

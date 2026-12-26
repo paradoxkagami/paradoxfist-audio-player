@@ -1,6 +1,6 @@
 //! Pure-Rust Neural Amp Modeler (NAM) tube amplifier simulation stage.
 //!
-//! Backed by MIT-licensed `nam-rs` (0.5.x) with full host-side audio DSP:
+//! Backed by MIT-licensed `nam-rs` (0.5.x) with full host-side Hi-Fi DSP:
 //! - Dual-mono stereo processing (two independent `nam_rs::Model` states)
 //! - Input drive gain (dB) and output trim gain (dB)
 //! - Official NAM `-18 dBFS` loudness normalization (clamped to safe bounds)
@@ -9,7 +9,8 @@
 //! - Streaming anti-aliased `rubato::FftFixedIn` sample-rate bridge when playback
 //!   sample rate differs from the model's `expected_sample_rate` (e.g., 44.1 / 88.2 /
 //!   96 / 176.4 / 192 kHz -> 48 kHz -> playback rate), with impulse-measured exact
-//!   dry delay-line alignment so wet/dry blending stays phase-coherent.
+//!   dry delay-line alignment so wet/dry blending stays phase-coherent without comb
+//!   filtering.
 //! - Smooth 15 ms wet/dry & gain ramp and strict NaN/Inf guard.
 
 use std::collections::{HashSet, VecDeque};
@@ -123,6 +124,7 @@ impl PreparedNamTube {
             None => (false, 1),
         };
 
+        // Pre-warm both channels with silence and verify finite output
         let mut warm = [0.0_f32; CHUNK_FRAMES];
         for _ in 0..4 {
             warm.fill(0.0);
@@ -157,6 +159,7 @@ impl PreparedNamTube {
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .to_string();
+        // Strip Windows verbatim prefix cleanly (`\\?\UNC\host\...` -> `\\host\...`, `\\?\C:\...` -> `C:\...`)
         let clean_path = if let Some(unc) = canon_path.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
         } else if let Some(local) = canon_path.strip_prefix(r"\\?\") {
@@ -184,9 +187,134 @@ impl PreparedNamTube {
     }
 }
 
-/// Inspect a `.nam` file's metadata without keeping model weights in memory.
+/// Clean a canonicalized path string (strips Windows verbatim `\\?\` / `\\?\UNC\` prefixes).
+fn clean_canonical_path(path: &Path) -> String {
+    let canon_path = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    if let Some(unc) = canon_path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = canon_path.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        canon_path
+    }
+}
+
+/// Lightweight JSON header structures so `inspect_nam_file` / `scan_nam_dirs`
+/// NEVER deserialize weight arrays, allocate `nam_rs::Model`s, or run warmup inference.
+#[derive(Deserialize)]
+struct NamHeaderFile {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    sample_rate: Option<f64>,
+    #[serde(default)]
+    metadata: Option<NamHeaderMetadata>,
+    #[serde(default)]
+    config: Option<NamHeaderConfig>,
+}
+
+#[derive(Deserialize)]
+struct NamHeaderMetadata {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    loudness: Option<f64>,
+    #[serde(default)]
+    input_level_dbu: Option<f64>,
+    #[serde(default)]
+    output_level_dbu: Option<f64>,
+    #[serde(default)]
+    includes_cab: Option<bool>,
+    #[serde(default)]
+    gear_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NamHeaderConfig {
+    #[serde(default)]
+    submodels: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    models: Option<Vec<serde::de::IgnoredAny>>,
+}
+
+/// Inspect a `.nam` file's metadata via lightweight JSON header parsing
+/// (skips weight deserialization, model instantiation, and inference pre-warming).
 pub fn inspect_nam_file(path: &Path) -> Result<NamModelInfo, String> {
-    PreparedNamTube::load_from_file(path).map(|p| p.info)
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("无法打开 NAM 文件 {}: {e}", path.display()))?;
+    let reader = std::io::BufReader::new(file);
+    let hdr: NamHeaderFile = serde_json::from_reader(reader)
+        .map_err(|e| format!("无法解析 NAM 元数据 {}: {e}", path.display()))?;
+    if hdr.architecture.trim().is_empty() {
+        return Err(format!("无效 NAM 文件（缺少 architecture 字段）: {}", path.display()));
+    }
+
+    let expected_sr = match hdr.sample_rate {
+        Some(sr) if sr.is_finite() && sr > 1000.0 => sr.round() as u32,
+        _ => 48_000,
+    };
+
+    let sub_count = hdr
+        .config
+        .as_ref()
+        .and_then(|c| c.submodels.as_ref().or(c.models.as_ref()))
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let slimmable = hdr.architecture.eq_ignore_ascii_case("SlimmableContainer") && sub_count > 0;
+    let submodels = if slimmable { sub_count } else { 1 };
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.nam")
+        .to_string();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&file_name)
+        .to_string();
+    let meta = hdr.metadata.as_ref();
+    let display_name = meta
+        .and_then(|m| m.name.as_deref())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stem);
+
+    let includes_cab = meta.and_then(|m| {
+        if m.includes_cab.is_some() {
+            m.includes_cab
+        } else {
+            match m.gear_type.as_deref() {
+                Some("amp_cab" | "full_rig" | "ir") => Some(true),
+                Some("amp" | "pedal") => Some(false),
+                _ => None,
+            }
+        }
+    });
+
+    Ok(NamModelInfo {
+        path: clean_canonical_path(path),
+        file_name,
+        display_name,
+        architecture: hdr.architecture,
+        version: hdr.version,
+        expected_sample_rate: expected_sr,
+        loudness_dbfs: meta.and_then(|m| m.loudness).filter(|v| v.is_finite()),
+        input_level_dbu: meta
+            .and_then(|m| m.input_level_dbu)
+            .filter(|v| v.is_finite()),
+        output_level_dbu: meta
+            .and_then(|m| m.output_level_dbu)
+            .filter(|v| v.is_finite()),
+        includes_cab,
+        slimmable,
+        submodels,
+    })
 }
 
 /// Scan candidate directories for valid `.nam` model files, deduplicated by canonical path.
@@ -225,6 +353,7 @@ pub fn scan_nam_dirs(dirs: &[PathBuf]) -> Vec<NamModelInfo> {
     results
 }
 
+/// Official NAM 1st-order 5 Hz high-pass DC blocker.
 #[derive(Debug, Clone, Copy)]
 struct DcBlocker {
     alpha: f64,
@@ -264,6 +393,9 @@ impl DcBlocker {
     }
 }
 
+/// Streaming anti-aliased sample-rate bridge (`proc_rate -> model_rate -> proc_rate`)
+/// with pre-measured exact dry delay-line alignment so in-place wet/dry mixing has
+/// zero comb filtering and never starves for output frames.
 struct RateBridge {
     proc_rate: u32,
     model_rate: u32,
@@ -300,6 +432,7 @@ impl RateBridge {
         let up_out = up.output_buffer_allocate(true);
         let down_out = down.output_buffer_allocate(true);
 
+        // Conservative prefill so `wet_l/wet_r` never runs dry on any block size
         let down_in_at_proc =
             ((down_chunk as f64) * (proc_rate as f64) / (model_rate as f64)).ceil() as usize;
         let prefill_frames = up_chunk + down_in_at_proc + 256;
@@ -325,6 +458,7 @@ impl RateBridge {
             dry_delay_frames: prefill_frames,
         };
 
+        // Measure exact round-trip impulse delay through `up -> down` with identity mid-stage
         bridge.measure_exact_delay();
         bridge.reset();
         Some(bridge)
@@ -452,18 +586,27 @@ pub struct NamTubeStage {
     bridge: Option<RateBridge>,
     dc_l: DcBlocker,
     dc_r: DcBlocker,
+    // Pre-allocated scratch buffers (zero heap allocation in `process_f32`)
     work_l: [f32; CHUNK_FRAMES],
     work_r: [f32; CHUNK_FRAMES],
     dry_l: [f32; CHUNK_FRAMES],
     dry_r: [f32; CHUNK_FRAMES],
+    // Click-free parameter smoothing (wet/dry, drive gain, output trim gain)
     cur_wet: f32,
+    cur_in_gain: f32,
+    cur_trim_gain: f32,
+    gains_initialized: bool,
+    dry_bypassed: bool,
+    frames_fed_since_reset: u64,
     ramp_step: f32,
+    gain_alpha: f32,
     applied_slim_light: Option<bool>,
 }
 
 impl NamTubeStage {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(8_000);
+        let ramp_samples = (sr as f64 * RAMP_SECONDS).max(1.0);
         Self {
             proc_rate: sr,
             settings: TubeSettings::default(),
@@ -476,30 +619,46 @@ impl NamTubeStage {
             dry_l: [0.0; CHUNK_FRAMES],
             dry_r: [0.0; CHUNK_FRAMES],
             cur_wet: 0.0,
-            ramp_step: (1.0 / (sr as f64 * RAMP_SECONDS).max(1.0)) as f32,
+            cur_in_gain: 1.0,
+            cur_trim_gain: 1.0,
+            gains_initialized: false,
+            dry_bypassed: true,
+            frames_fed_since_reset: 0,
+            ramp_step: (1.0 / ramp_samples) as f32,
+            gain_alpha: (1.0 - (-1.0 / (ramp_samples * 0.35)).exp()) as f32,
             applied_slim_light: None,
         }
     }
 
     pub fn configure(&mut self, sample_rate: u32) {
         let sr = sample_rate.max(8_000);
+        let ramp_samples = (sr as f64 * RAMP_SECONDS).max(1.0);
         self.proc_rate = sr;
-        self.ramp_step = (1.0 / (sr as f64 * RAMP_SECONDS).max(1.0)) as f32;
+        self.ramp_step = (1.0 / ramp_samples) as f32;
+        self.gain_alpha = (1.0 - (-1.0 / (ramp_samples * 0.35)).exp()) as f32;
         self.rebuild_rate_dependent();
     }
 
+    /// Install a freshly prepared NAM bank (constructed off the audio thread) or clear it.
     pub fn install_bank(&mut self, bank: Option<PreparedNamTube>) {
         self.bank = bank;
         self.applied_slim_light = None;
         self.cur_wet = 0.0;
+        self.gains_initialized = false;
+        self.dry_bypassed = true;
+        self.frames_fed_since_reset = 0;
         self.sync_slim_mode();
         self.rebuild_rate_dependent();
     }
 
+    /// Take ownership of the installed NAM bank back (e.g. to carry across track switches without reloading).
     pub fn take_bank(&mut self) -> Option<PreparedNamTube> {
         let bank = self.bank.take();
         self.bridge = None;
         self.cur_wet = 0.0;
+        self.gains_initialized = false;
+        self.dry_bypassed = true;
+        self.frames_fed_since_reset = 0;
         bank
     }
 
@@ -549,7 +708,9 @@ impl NamTubeStage {
         let was_enabled = self.settings.enabled;
         let slim_changed = self.settings.slim_light != settings.slim_light;
         self.settings = settings;
-        if !was_enabled && settings.enabled {
+        // Only hard-reset on off->on if already completely faded out (dry_bypassed);
+        // turning off fades out smoothly via `cur_wet -> 0.0` in `process_f32`.
+        if !was_enabled && settings.enabled && self.dry_bypassed {
             self.reset();
         }
         if slim_changed {
@@ -568,6 +729,9 @@ impl NamTubeStage {
             bridge.reset();
         }
         self.cur_wet = 0.0;
+        self.gains_initialized = false;
+        self.dry_bypassed = true;
+        self.frames_fed_since_reset = 0;
     }
 
     fn sync_slim_mode(&mut self) {
@@ -583,7 +747,14 @@ impl NamTubeStage {
             if let Some(s) = bank.right.as_slimmable_mut() {
                 s.set_slim_size_and_reset(target);
             }
+            self.dc_l.reset();
+            self.dc_r.reset();
+            if let Some(bridge) = self.bridge.as_mut() {
+                bridge.reset();
+            }
             self.cur_wet = 0.0;
+            self.gains_initialized = false;
+            self.frames_fed_since_reset = 0;
         }
         self.applied_slim_light = Some(want_light);
     }
@@ -611,41 +782,63 @@ impl NamTubeStage {
                 b.reset();
             }
         }
+        self.frames_fed_since_reset = 0;
     }
 
+    /// Process interleaved stereo `f32` PCM in-place with click-free ramping on
+    /// `enabled`, `wet`, `drive_db`, and `output_db`.
     pub fn process_f32(&mut self, pcm: &mut [f32]) {
-        if !self.settings.enabled || self.bank.is_none() {
+        if self.bank.is_none() {
             self.cur_wet = 0.0;
+            self.dry_bypassed = true;
             return;
         }
-        let target_wet = self.settings.wet.clamp(0.0, 1.0);
+        let target_wet = if self.settings.enabled {
+            self.settings.wet.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if target_wet <= 1e-4 && self.cur_wet <= 1e-4 {
+            if !self.dry_bypassed {
+                self.reset();
+            }
             return;
         }
 
-        let in_gain = 10.0_f64.powf(self.settings.drive_db.clamp(-12.0, 12.0) as f64 / 20.0) as f32;
+        self.dry_bypassed = false;
+        let target_in_gain =
+            10.0_f64.powf(self.settings.drive_db.clamp(-12.0, 12.0) as f64 / 20.0) as f32;
         let norm_db = self
             .bank
             .as_ref()
             .map(|b| b.info.normalization_gain_db(self.settings.normalize))
             .unwrap_or(0.0);
-        let out_gain =
-            10.0_f64.powf((norm_db + self.settings.output_db.clamp(-12.0, 12.0) as f64) / 20.0)
-                as f32;
+        let norm_gain = 10.0_f64.powf(norm_db / 20.0) as f32;
+        let target_trim_gain =
+            10.0_f64.powf(self.settings.output_db.clamp(-12.0, 12.0) as f64 / 20.0) as f32;
+        if !self.gains_initialized {
+            self.cur_in_gain = target_in_gain;
+            self.cur_trim_gain = target_trim_gain;
+            self.gains_initialized = true;
+        }
+
         let dc_on = self.settings.dc_blocker;
         let step = self.ramp_step;
+        let g_alpha = self.gain_alpha;
 
         let total_frames = pcm.len() / 2;
+        self.frames_fed_since_reset = self.frames_fed_since_reset.saturating_add(total_frames as u64);
         let mut frame_off = 0usize;
 
         while frame_off < total_frames {
             let n = (total_frames - frame_off).min(CHUNK_FRAMES);
             for i in 0..n {
+                self.cur_in_gain += (target_in_gain - self.cur_in_gain) * g_alpha;
                 let idx = (frame_off + i) * 2;
                 self.dry_l[i] = pcm[idx];
                 self.dry_r[i] = pcm[idx + 1];
-                self.work_l[i] = pcm[idx] * in_gain;
-                self.work_r[i] = pcm[idx + 1] * in_gain;
+                self.work_l[i] = pcm[idx] * self.cur_in_gain;
+                self.work_r[i] = pcm[idx + 1] * self.cur_in_gain;
             }
 
             if let Some(bridge) = self.bridge.as_mut() {
@@ -664,20 +857,21 @@ impl NamTubeStage {
                     for s in ml.iter_mut() {
                         let v = if s.is_finite() { *s } else { 0.0 };
                         let d = if dc_on { dc_l.process(v) } else { v };
-                        *s = d * out_gain;
+                        *s = d * norm_gain;
                     }
                     for s in mr.iter_mut() {
                         let v = if s.is_finite() { *s } else { 0.0 };
                         let d = if dc_on { dc_r.process(v) } else { v };
-                        *s = d * out_gain;
+                        *s = d * norm_gain;
                     }
                 });
 
                 for i in 0..n {
+                    self.cur_trim_gain += (target_trim_gain - self.cur_trim_gain) * g_alpha;
                     let dl = bridge.dry_l.pop_front().unwrap_or(0.0);
                     let dr = bridge.dry_r.pop_front().unwrap_or(0.0);
-                    let wl = bridge.wet_l.pop_front().unwrap_or(0.0);
-                    let wr = bridge.wet_r.pop_front().unwrap_or(0.0);
+                    let wl = bridge.wet_l.pop_front().unwrap_or(0.0) * self.cur_trim_gain;
+                    let wr = bridge.wet_r.pop_front().unwrap_or(0.0) * self.cur_trim_gain;
                     let w = Self::step_ramp(&mut self.cur_wet, target_wet, step);
                     let idx = (frame_off + i) * 2;
                     pcm[idx] = dl * (1.0 - w) + wl * w;
@@ -689,6 +883,7 @@ impl NamTubeStage {
                 bank.right.process_buffer(&mut self.work_r[..n]);
 
                 for i in 0..n {
+                    self.cur_trim_gain += (target_trim_gain - self.cur_trim_gain) * g_alpha;
                     let rl = if self.work_l[i].is_finite() {
                         self.work_l[i]
                     } else {
@@ -699,8 +894,9 @@ impl NamTubeStage {
                     } else {
                         0.0
                     };
-                    let wl = if dc_on { self.dc_l.process(rl) } else { rl } * out_gain;
-                    let wr = if dc_on { self.dc_r.process(rr) } else { rr } * out_gain;
+                    let out_g = norm_gain * self.cur_trim_gain;
+                    let wl = if dc_on { self.dc_l.process(rl) } else { rl } * out_g;
+                    let wr = if dc_on { self.dc_r.process(rr) } else { rr } * out_g;
                     let w = Self::step_ramp(&mut self.cur_wet, target_wet, step);
                     let idx = (frame_off + i) * 2;
                     pcm[idx] = self.dry_l[i] * (1.0 - w) + wl * w;
@@ -710,6 +906,38 @@ impl NamTubeStage {
 
             frame_off += n;
         }
+
+        if target_wet <= 1e-4 && self.cur_wet <= 1e-4 {
+            self.reset();
+        }
+    }
+
+    /// Latency (in processing-rate frames) currently buffered inside the sample-rate bridge.
+    pub fn bridge_latency_frames(&self) -> usize {
+        if self.dry_bypassed {
+            0
+        } else {
+            self.bridge.as_ref().map(|b| b.dry_delay_frames).unwrap_or(0)
+        }
+    }
+
+    /// Flush remaining audio frames buffered inside `RateBridge` (`dry_l/r`, `wet_l/r`) at EOF
+    /// so high-sample-rate bridged playback never truncates track endings.
+    pub fn flush(&mut self, out: &mut Vec<f32>) {
+        if self.dry_bypassed || self.bank.is_none() || self.frames_fed_since_reset == 0 {
+            return;
+        }
+        let delay = match &self.bridge {
+            Some(b) => b.dry_delay_frames,
+            None => return,
+        };
+        if delay == 0 {
+            return;
+        }
+        let start_len = out.len();
+        out.resize(start_len + delay * 2, 0.0);
+        self.process_f32(&mut out[start_len..]);
+        self.reset();
     }
 
     #[inline]
@@ -739,11 +967,15 @@ mod tests {
     #[test]
     fn dc_blocker_attenuates_dc_and_passes_1khz() {
         let mut dc = DcBlocker::new(48_000);
+        // Feed constant DC + 1 kHz sine for 1 second
         let mut last_dc = 0.0_f32;
         for _ in 0..48_000 {
             last_dc = dc.process(0.5);
         }
-        assert!(last_dc.abs() < 1e-4, "5 Hz DC blocker must strip constant DC, got {last_dc}");
+        assert!(
+            last_dc.abs() < 1e-4,
+            "5 Hz DC blocker must strip constant DC, got {last_dc}"
+        );
 
         dc.reset();
         let mut peak = 0.0_f32;
@@ -754,7 +986,10 @@ mod tests {
                 peak = peak.max(y.abs());
             }
         }
-        assert!((peak - 1.0).abs() < 0.01, "1 kHz passband must be transparent, got peak={peak}");
+        assert!(
+            (peak - 1.0).abs() < 0.01,
+            "1 kHz passband must be transparent, got peak={peak}"
+        );
     }
 
     #[test]
@@ -795,33 +1030,150 @@ mod tests {
     }
 
     #[test]
-    fn optional_external_nam_models_process_stereo_direct_and_bridged() {
-        let Ok(dir_str) = std::env::var("NAM_TEST_DIR") else {
+    fn lightweight_header_inspector_parses_metadata_without_weights() {
+        let tmp = std::env::temp_dir().join("paradoxfist_nam_hdr_test.nam");
+        let json = r#"{
+            "version": "0.7.0",
+            "architecture": "SlimmableContainer",
+            "sample_rate": 48000,
+            "config": { "submodels": [{"id": 0}, {"id": 1}] },
+            "metadata": {
+                "name": "Header Only Amp",
+                "loudness": -20.5,
+                "input_level_dbu": 12.0,
+                "output_level_dbu": 18.0,
+                "gear_type": "amp_cab"
+            },
+            "weights": [0.1, 0.2, 0.3]
+        }"#;
+        std::fs::write(&tmp, json).unwrap();
+        let info = inspect_nam_file(&tmp).expect("inspect header");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(info.display_name, "Header Only Amp");
+        assert_eq!(info.architecture, "SlimmableContainer");
+        assert_eq!(info.expected_sample_rate, 48_000);
+        assert!(info.slimmable);
+        assert_eq!(info.submodels, 2);
+        assert_eq!(info.includes_cab, Some(true));
+        assert!((info.loudness_dbfs.unwrap() + 20.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_nam_models_process_stereo_direct_and_bridged_if_present() {
+        let Ok(dir) = std::env::var("PARADOXFIST_NAM_DIR").map(PathBuf::from) else {
             return;
         };
-        let dir = Path::new(&dir_str);
         if !dir.is_dir() {
             return;
         }
-        let models = scan_nam_dirs(&[dir.to_path_buf()]);
-        if models.is_empty() {
-            return;
-        }
+        let models = scan_nam_dirs(&[dir]);
+        assert!(
+            !models.is_empty(),
+            "expected .nam files in PARADOXFIST_NAM_DIR"
+        );
+        // Verify bridged 192 kHz -> 48 kHz -> 192 kHz EOF flush preserves tail impulse
+        let bank_flush = PreparedNamTube::load_from_file(&PathBuf::from(&models[0].path))
+            .expect("load .nam for flush test");
+        let mut stage_flush = NamTubeStage::new(192_000);
+        stage_flush.install_bank(Some(bank_flush));
+        stage_flush.set_settings(TubeSettings {
+            enabled: true,
+            wet: 0.5,
+            ..TubeSettings::default()
+        });
+        let total_frames = 8192usize;
+        let mut buf_flush = vec![0.0_f32; total_frames * 2];
+        // Put a strong impulse right near EOF (16 frames before end) so it resides inside RateBridge
+        buf_flush[(total_frames - 16) * 2] = 0.8;
+        buf_flush[(total_frames - 16) * 2 + 1] = 0.8;
+        stage_flush.process_f32(&mut buf_flush);
+        let mut tail = Vec::new();
+        stage_flush.flush(&mut tail);
+        assert!(
+            tail.len() >= 2000,
+            "expected substantial bridged tail frames from 192kHz RateBridge, got {} samples",
+            tail.len()
+        );
+        let tail_peak = tail.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            tail_peak > 0.1,
+            "tail impulse near EOF must emerge from NamTubeStage::flush, got peak={tail_peak}"
+        );
 
-        let bank = PreparedNamTube::load_from_file(Path::new(&models[0].path)).expect("load .nam");
+        let first_path = PathBuf::from(&models[0].path);
+        let bank = PreparedNamTube::load_from_file(&first_path).expect("load .nam");
+
+        // 1. Native 48 kHz direct path + stereo channel isolation
         let mut stage = NamTubeStage::new(48_000);
         stage.install_bank(Some(bank));
+        assert!(!stage.is_bridged());
         stage.set_settings(TubeSettings {
             enabled: true,
             wet: 1.0,
+            normalize: true,
+            dc_blocker: true,
             ..TubeSettings::default()
         });
-        let mut stereo = vec![0.0_f32; 4096 * 2];
-        for i in 0..4096 {
+        assert!(stage.active_label().unwrap().contains("48k直通"));
+
+        let frames = 4096usize;
+        let mut stereo = vec![0.0_f32; frames * 2];
+        for i in 0..frames {
             let t = i as f64 / 48_000.0;
             stereo[i * 2] = 0.25 * (2.0 * PI * 440.0 * t).sin() as f32;
+            // Keep right channel silent to verify zero L->R crosstalk
+            stereo[i * 2 + 1] = 0.0;
         }
         stage.process_f32(&mut stereo);
         assert!(stereo.iter().all(|x| x.is_finite()));
+        let l_peak = stereo
+            .chunks_exact(2)
+            .skip(1024)
+            .map(|f| f[0].abs())
+            .fold(0.0_f32, f32::max);
+        let r_peak = stereo
+            .chunks_exact(2)
+            .skip(1024)
+            .map(|f| f[1].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(l_peak > 1e-3, "expected audible L output, got {l_peak}");
+        assert!(
+            r_peak < 1e-3,
+            "silent R channel should have negligible noise/crosstalk, got {r_peak}"
+        );
+
+        // 2. Bridged 44.1 kHz & 96 kHz paths with 50% wet/dry mix
+        for &sr in &[44_100u32, 96_000u32] {
+            stage.configure(sr);
+            assert!(stage.is_bridged(), "expected rate bridge for {sr} Hz");
+            assert!(stage.active_label().unwrap().contains("48k桥接"));
+            stage.set_settings(TubeSettings {
+                enabled: true,
+                wet: 0.5,
+                slim_light: true,
+                ..TubeSettings::default()
+            });
+            let mut buf = vec![0.0_f32; 8192 * 2];
+            for i in 0..8192 {
+                let t = i as f64 / sr as f64;
+                let s = 0.2 * (2.0 * PI * 440.0 * t).sin() as f32;
+                buf[i * 2] = s;
+                buf[i * 2 + 1] = s;
+            }
+            // Feed in irregular chunk sizes (e.g. 333 frames) to test arbitrary framing
+            let mut off = 0usize;
+            while off < buf.len() {
+                let take = (buf.len() - off).min(333 * 2);
+                stage.process_f32(&mut buf[off..off + take]);
+                off += take;
+            }
+            assert!(buf.iter().all(|x| x.is_finite()));
+            let peak = buf
+                .chunks_exact(2)
+                .skip(4096)
+                .map(|f| f[0].abs())
+                .fold(0.0_f32, f32::max);
+            assert!(peak > 0.05 && peak < 20.0, "sr={sr} unexpected peak={peak}");
+        }
     }
 }
