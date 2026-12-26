@@ -95,12 +95,17 @@ impl DspChain {
         self.settings
     }
 
-    /// Processes stereo interleaved f32 samples in place and returns `(peak_l, peak_r)` in [0.0, 1.0].
-    /// Intermediate DSP stages run unclipped in floating point; final clamping happens once after volume.
-    pub fn process_f32(&mut self, pcm: &mut [f32]) -> (f32, f32) {
+    /// Processes the pre-EQ stages (`HF Restore -> Analog Vinyl`) in place without clipping.
+    pub fn process_pre_eq_f32(&mut self, pcm: &mut [f32]) {
         if !self.settings.direct_source {
             self.hf_restore.process_f32(pcm);
             self.vinyl.process_f32(pcm);
+        }
+    }
+
+    /// Processes the post-tube stages (`10-Band EQ -> Volume -> final clamp`) and returns `(peak_l, peak_r)`.
+    pub fn process_post_eq_f32(&mut self, pcm: &mut [f32]) -> (f32, f32) {
+        if !self.settings.direct_source {
             self.eq.process_f32(pcm);
             let vol = self.settings.volume.clamp(0.0, 1.0);
             if (vol - 1.0).abs() > 1e-5 {
@@ -126,6 +131,13 @@ impl DspChain {
             }
         }
         (peak_l.min(1.0), peak_r.min(1.0))
+    }
+
+    /// Processes stereo interleaved f32 samples in place and returns `(peak_l, peak_r)` in [0.0, 1.0].
+    /// Intermediate DSP stages run unclipped in floating point; final clamping happens once after volume.
+    pub fn process_f32(&mut self, pcm: &mut [f32]) -> (f32, f32) {
+        self.process_pre_eq_f32(pcm);
+        self.process_post_eq_f32(pcm)
     }
 }
 

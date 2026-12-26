@@ -18,6 +18,9 @@ use paradoxfist_library::db::LibraryDb;
 use paradoxfist_library::scanner::scan_directory;
 use paradoxfist_library::TrackRecord;
 use paradoxfist_output::AudioDeviceInfo;
+use paradoxfist_tube::{
+    list_models_in_dir, load_model_file, resolve_managed_model_path, TubeModelEntry, TubeSettings,
+};
 
 struct AppState {
     engine: PlayerEngine,
@@ -274,6 +277,74 @@ fn set_dsp_settings(settings: DspSettings, state: State<'_, AppState>) {
     state.engine.update_dsp(settings);
 }
 
+fn resolve_models_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("models");
+        }
+    }
+    PathBuf::from("models")
+}
+
+fn spawn_tube_loader(loader: player::TubeLoaderHandle, path: PathBuf) {
+    loader.begin();
+    let slim = loader.initial_slim();
+    std::thread::Builder::new()
+        .name("paradoxfist-nam-loader".into())
+        .spawn(move || match load_model_file(&path, slim) {
+            Ok(bank) => loader.finish_ok(bank),
+            Err(e) => loader.finish_err(e.to_string()),
+        })
+        .unwrap_or_else(|e| {
+            let msg = format!("无法启动模型加载线程: {e}");
+            log::warn!("{msg}");
+            std::process::abort();
+        });
+}
+
+#[tauri::command]
+fn set_tube_settings(settings: TubeSettings, state: State<'_, AppState>) {
+    state.engine.update_tube_settings(settings);
+}
+
+#[tauri::command]
+fn list_tube_models() -> Vec<TubeModelEntry> {
+    list_models_in_dir(&resolve_models_dir())
+}
+
+#[tauri::command]
+fn load_tube_model(model_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    let path = resolve_managed_model_path(&resolve_models_dir(), &model_id)
+        .map_err(|e| e.to_string())?;
+    spawn_tube_loader(state.engine.tube_loader_handle(), path);
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_and_load_tube_model(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("Neural Amp Modeler (.nam)", &["nam"])
+        .blocking_pick_file();
+    let Some(file) = picked else {
+        return Ok(false);
+    };
+    let path = file
+        .into_path()
+        .map_err(|e| format!("Invalid model path: {e}"))?;
+    spawn_tube_loader(state.engine.tube_loader_handle(), path);
+    Ok(true)
+}
+
+#[tauri::command]
+fn clear_tube_model(state: State<'_, AppState>) {
+    state.engine.clear_tube_model();
+}
+
 #[tauri::command]
 fn set_output_config(config: OutputConfig, state: State<'_, AppState>) {
     state.engine.update_output(config);
@@ -424,6 +495,11 @@ fn main() {
             stop_playback,
             seek_to,
             set_dsp_settings,
+            set_tube_settings,
+            list_tube_models,
+            load_tube_model,
+            pick_and_load_tube_model,
+            clear_tube_model,
             set_output_config,
             toggle_fullscreen,
             set_fullscreen,

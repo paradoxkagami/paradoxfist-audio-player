@@ -45,6 +45,17 @@ let dspState = {
   volume: 1.0,
 };
 
+let tubeState = {
+  enabled: false,
+  input_gain_db: 0.0,
+  output_gain_db: 0.0,
+  loudness_normalize: true,
+  slim: 1.0,
+  wet: 1.0,
+};
+
+let latestTubeStatus = null;
+
 let latestSnapshot = null;
 let cassetteAngle = 0;
 let lastCoverRev = 0;
@@ -341,6 +352,90 @@ async function pushDspSettings() {
   }
 }
 
+async function pushTubeSettings() {
+  try {
+    await invoke("set_tube_settings", { settings: tubeState });
+    syncTubeControlsUI();
+  } catch (e) {
+    console.error("set_tube_settings failed:", e);
+  }
+}
+
+function fmtSignedDb(v) {
+  const n = Number(v) || 0;
+  return `${n >= 0 ? "+" : ""}${n.toFixed(1)} dB`;
+}
+
+function syncTubeControlsUI() {
+  document.getElementById("chk-tube").checked = tubeState.enabled;
+  document.getElementById("chk-tube-norm").checked = tubeState.loudness_normalize;
+  document.getElementById("rng-tube-in").value = String(tubeState.input_gain_db);
+  document.getElementById("rng-tube-out").value = String(tubeState.output_gain_db);
+  document.getElementById("rng-tube-wet").value = String(Math.round(tubeState.wet * 100));
+  document.getElementById("rng-tube-slim").value = String(tubeState.slim);
+
+  document.getElementById("val-tube-in").textContent = fmtSignedDb(tubeState.input_gain_db);
+  document.getElementById("val-tube-out").textContent = fmtSignedDb(tubeState.output_gain_db);
+  document.getElementById("val-tube-wet").textContent = `${Math.round(tubeState.wet * 100)}%`;
+  document.getElementById("val-tube-slim").textContent = Number(tubeState.slim).toFixed(2);
+
+  const qTube = document.getElementById("quick-tube");
+  const model = latestTubeStatus && latestTubeStatus.active_model;
+  const active = tubeState.enabled && !dspState.direct_source && Boolean(model);
+  qTube.classList.toggle("on", active);
+  if (active) {
+    qTube.textContent = `胆机 · ${model.display_name}`;
+  } else if (tubeState.enabled && !model) {
+    qTube.textContent = "胆机 (未加载模型)";
+  } else {
+    qTube.textContent = "胆机 NAM OFF";
+  }
+
+  const dot = document.getElementById("tube-dot");
+  const txt = document.getElementById("tube-status-text");
+  if (latestTubeStatus) {
+    dot.className = "tube-dot";
+    if (latestTubeStatus.state === "ready") dot.classList.add("ready");
+    else if (latestTubeStatus.state === "loading") dot.classList.add("loading");
+    else if (latestTubeStatus.state === "error") dot.classList.add("error");
+    else if (
+      latestTubeStatus.state === "bypass_rate" ||
+      latestTubeStatus.state === "bypass_direct"
+    ) {
+      dot.classList.add("bypass");
+    }
+    txt.textContent = latestTubeStatus.message || "未加载 .nam 模型";
+  }
+}
+
+async function refreshTubeModels() {
+  try {
+    const models = await invoke("list_tube_models");
+    const sel = document.getElementById("sel-tube-model");
+    const prev = sel.value;
+    sel.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent =
+      models.length > 0
+        ? "（请选择 models/ 目录中的 .nam 模型）"
+        : "（models/ 目录为空，可点击右侧导入 .nam）";
+    sel.appendChild(defOpt);
+    models.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const kb = (m.size_bytes / 1024).toFixed(0);
+      opt.textContent = `${m.file_name} (${kb} KB)`;
+      sel.appendChild(opt);
+    });
+    if (prev && models.some((m) => m.id === prev)) {
+      sel.value = prev;
+    }
+  } catch (e) {
+    console.error("list_tube_models failed:", e);
+  }
+}
+
 function syncDspControlsUI() {
   document.getElementById("chk-direct").checked = dspState.direct_source;
   document.getElementById("chk-hf").checked = dspState.hf_restore.enabled;
@@ -387,6 +482,7 @@ function syncDspControlsUI() {
 
   const volSlider = document.getElementById("vol-slider");
   volSlider.disabled = dspState.direct_source;
+  syncTubeControlsUI();
 }
 
 async function loadDevices() {
@@ -545,6 +641,10 @@ async function pollSnapshot() {
   try {
     const snap = await invoke("get_state");
     latestSnapshot = snap;
+    if (snap.tube_status) {
+      latestTubeStatus = snap.tube_status;
+      syncTubeControlsUI();
+    }
 
     if (snap.track && snap.track.path !== currentTrackPath) {
       currentTrackPath = snap.track.path;
@@ -1265,6 +1365,71 @@ async function bootstrap() {
     dspState.eq.enabled = !dspState.eq.enabled;
     pushDspSettings();
   });
+  document.getElementById("quick-tube").addEventListener("click", () => {
+    dspState.direct_source = false;
+    tubeState.enabled = !tubeState.enabled;
+    pushTubeSettings();
+    pushDspSettings();
+  });
+
+  // NAM Tube Stage controls
+  document.getElementById("chk-tube").addEventListener("change", (e) => {
+    tubeState.enabled = e.target.checked;
+    if (e.target.checked && dspState.direct_source) {
+      dspState.direct_source = false;
+      pushDspSettings();
+    }
+    pushTubeSettings();
+  });
+  document.getElementById("chk-tube-norm").addEventListener("change", (e) => {
+    tubeState.loudness_normalize = e.target.checked;
+    pushTubeSettings();
+  });
+  document.getElementById("rng-tube-in").addEventListener("input", (e) => {
+    tubeState.input_gain_db = parseFloat(e.target.value);
+    pushTubeSettings();
+  });
+  document.getElementById("rng-tube-out").addEventListener("input", (e) => {
+    tubeState.output_gain_db = parseFloat(e.target.value);
+    pushTubeSettings();
+  });
+  document.getElementById("rng-tube-wet").addEventListener("input", (e) => {
+    tubeState.wet = parseInt(e.target.value, 10) / 100.0;
+    pushTubeSettings();
+  });
+  document.getElementById("rng-tube-slim").addEventListener("input", (e) => {
+    tubeState.slim = parseFloat(e.target.value);
+    pushTubeSettings();
+  });
+  document.getElementById("sel-tube-model").addEventListener("change", async (e) => {
+    const id = e.target.value;
+    if (!id) return;
+    try {
+      await invoke("load_tube_model", { modelId: id });
+    } catch (err) {
+      console.error("load_tube_model failed:", err);
+    }
+  });
+  document.getElementById("btn-tube-import").addEventListener("click", async () => {
+    try {
+      const ok = await invoke("pick_and_load_tube_model");
+      if (ok && !tubeState.enabled) {
+        tubeState.enabled = true;
+        pushTubeSettings();
+      }
+    } catch (err) {
+      console.error("pick_and_load_tube_model failed:", err);
+    }
+  });
+  document.getElementById("btn-tube-refresh").addEventListener("click", refreshTubeModels);
+  document.getElementById("btn-tube-clear").addEventListener("click", async () => {
+    try {
+      await invoke("clear_tube_model");
+      document.getElementById("sel-tube-model").value = "";
+    } catch (err) {
+      console.error("clear_tube_model failed:", err);
+    }
+  });
 
   // Sound settings card controls
   document.getElementById("chk-direct").addEventListener("change", (e) => {
@@ -1428,7 +1593,14 @@ async function bootstrap() {
       eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
     };
   }
+  if (initSnap && initSnap.tube) {
+    tubeState = { ...tubeState, ...initSnap.tube };
+  }
+  if (initSnap && initSnap.tube_status) {
+    latestTubeStatus = initSnap.tube_status;
+  }
   syncDspControlsUI();
+  await refreshTubeModels();
   await loadTracks();
 
   setInterval(pollSnapshot, 50);

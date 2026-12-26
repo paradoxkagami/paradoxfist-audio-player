@@ -1,0 +1,11 @@
+[package]
+name = "paradoxfist-tube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust NAM (Neural Amp Modeler) tube amp stage host for ParadoxFist Audio Player"
+
+[dependencies]
+nam-rs = "=0.5.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

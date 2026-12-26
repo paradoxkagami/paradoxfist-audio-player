@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use paradoxfist_decode::pcm::PcmInfo;
 use paradoxfist_decode::{DsdReader, PcmDecoder};
 use paradoxfist_dsp::dsd_to_pcm::DsdToPcm;
 use paradoxfist_dsp::{DspChain, DspSettings};
@@ -16,6 +17,7 @@ use paradoxfist_output::asio_out::AsioStream;
 use paradoxfist_output::resampler::StereoResampler;
 use paradoxfist_output::wasapi_out::WasapiStream;
 use paradoxfist_output::{ActiveStreamInfo, DsdOutputMode, OutputBackend};
+use paradoxfist_tube::{PreparedTubeBank, TubeSettings, TubeStage, TubeStatus};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputConfig {
@@ -58,6 +60,8 @@ pub struct PlaybackSnapshot {
     pub active_stream: Option<ActiveStreamInfo>,
     pub signal_path: String,
     pub dsp: DspSettings,
+    pub tube: TubeSettings,
+    pub tube_status: TubeStatus,
     pub output_cfg: OutputConfig,
     pub last_error: Option<String>,
     pub track_ended_seq: u64,
@@ -82,6 +86,11 @@ struct SharedState {
     snapshot: Mutex<PlaybackSnapshot>,
     cover_data_uri: Mutex<Option<String>>,
     dsp_settings: Mutex<DspSettings>,
+    tube_settings: Mutex<TubeSettings>,
+    pending_tube_bank: Mutex<Option<Option<PreparedTubeBank>>>,
+    tube_has_model: AtomicBool,
+    tube_loading: AtomicBool,
+    tube_last_error: Mutex<Option<String>>,
     output_cfg: Mutex<OutputConfig>,
     stop_flag: AtomicBool,
     pause_flag: AtomicBool,
@@ -100,6 +109,8 @@ impl PlayerEngine {
     pub fn new() -> Self {
         let initial_out = Self::detect_preferred_output();
         let initial_dsp = DspSettings::default();
+        let initial_tube = TubeSettings::default();
+        let initial_tube_status = TubeStatus::default();
         let shared = Arc::new(SharedState {
             snapshot: Mutex::new(PlaybackSnapshot {
                 state: PlayState::Stopped,
@@ -112,12 +123,19 @@ impl PlayerEngine {
                 active_stream: None,
                 signal_path: "Idle".into(),
                 dsp: initial_dsp,
+                tube: initial_tube,
+                tube_status: initial_tube_status,
                 output_cfg: initial_out.clone(),
                 last_error: None,
                 track_ended_seq: 0,
             }),
             cover_data_uri: Mutex::new(None),
             dsp_settings: Mutex::new(initial_dsp),
+            tube_settings: Mutex::new(initial_tube),
+            pending_tube_bank: Mutex::new(None),
+            tube_has_model: AtomicBool::new(false),
+            tube_loading: AtomicBool::new(false),
+            tube_last_error: Mutex::new(None),
             output_cfg: Mutex::new(initial_out),
             stop_flag: AtomicBool::new(false),
             pause_flag: AtomicBool::new(false),
@@ -240,6 +258,40 @@ impl PlayerEngine {
         let _ = self.tx.send(EngineCmd::Wake);
     }
 
+    pub fn update_tube_settings(&self, settings: TubeSettings) {
+        let clean = settings.sanitized();
+        if let Ok(mut t) = self.shared.tube_settings.lock() {
+            *t = clean;
+        }
+        if let Ok(mut s) = self.shared.snapshot.lock() {
+            s.tube = clean;
+        }
+        let _ = self.tx.send(EngineCmd::Wake);
+    }
+
+    pub fn clear_tube_model(&self) {
+        self.shared.tube_has_model.store(false, Ordering::SeqCst);
+        self.shared.tube_loading.store(false, Ordering::SeqCst);
+        if let Ok(mut err) = self.shared.tube_last_error.lock() {
+            *err = None;
+        }
+        if let Ok(mut slot) = self.shared.pending_tube_bank.lock() {
+            *slot = Some(None);
+        }
+        if let Ok(mut s) = self.shared.snapshot.lock() {
+            s.tube_status = TubeStatus::default();
+        }
+        let _ = self.tx.send(EngineCmd::Wake);
+    }
+
+    /// Returns a clone of the shared handle so background model-loader threads can publish banks.
+    pub fn tube_loader_handle(&self) -> TubeLoaderHandle {
+        TubeLoaderHandle {
+            shared: Arc::clone(&self.shared),
+            tx: self.tx.clone(),
+        }
+    }
+
     pub fn update_output(&self, cfg: OutputConfig) {
         if let Ok(mut o) = self.shared.output_cfg.lock() {
             *o = cfg.clone();
@@ -274,11 +326,191 @@ impl PlayerEngine {
                 active_stream: None,
                 signal_path: "Idle".into(),
                 dsp: DspSettings::default(),
+                tube: TubeSettings::default(),
+                tube_status: TubeStatus::default(),
                 output_cfg: OutputConfig::default(),
                 last_error: None,
                 track_ended_seq: 0,
             })
     }
+}
+
+#[derive(Clone)]
+pub struct TubeLoaderHandle {
+    shared: Arc<SharedState>,
+    tx: Sender<EngineCmd>,
+}
+
+impl TubeLoaderHandle {
+    pub fn begin(&self) {
+        self.shared.tube_loading.store(true, Ordering::SeqCst);
+        if let Ok(mut err) = self.shared.tube_last_error.lock() {
+            *err = None;
+        }
+        if let Ok(mut s) = self.shared.snapshot.lock() {
+            s.tube_status.loading = true;
+            s.tube_status.state = "loading".into();
+            s.tube_status.message = "正在后台加载并预热 .nam 模型...".into();
+            s.tube_status.last_error = None;
+        }
+    }
+
+    pub fn finish_ok(&self, bank: PreparedTubeBank) {
+        self.shared.tube_has_model.store(true, Ordering::SeqCst);
+        self.shared.tube_loading.store(false, Ordering::SeqCst);
+        if let Ok(mut err) = self.shared.tube_last_error.lock() {
+            *err = None;
+        }
+        let info = bank.info().clone();
+        if let Ok(mut slot) = self.shared.pending_tube_bank.lock() {
+            *slot = Some(Some(bank));
+        }
+        if let Ok(mut s) = self.shared.snapshot.lock() {
+            s.tube_status.active_model = Some(info.clone());
+            s.tube_status.loading = false;
+            s.tube_status.state = "ready".into();
+            s.tube_status.message = format!(
+                "已加载：{} ({:.1} kHz · {})",
+                info.display_name,
+                info.expected_sample_rate as f64 / 1000.0,
+                info.architecture
+            );
+            s.tube_status.last_error = None;
+        }
+        let _ = self.tx.send(EngineCmd::Wake);
+    }
+
+    pub fn finish_err(&self, msg: String) {
+        self.shared.tube_loading.store(false, Ordering::SeqCst);
+        if let Ok(mut err) = self.shared.tube_last_error.lock() {
+            *err = Some(msg.clone());
+        }
+        if let Ok(mut s) = self.shared.snapshot.lock() {
+            s.tube_status.loading = false;
+            s.tube_status.state = "error".into();
+            s.tube_status.message = "模型加载失败".into();
+            s.tube_status.last_error = Some(msg);
+        }
+        let _ = self.tx.send(EngineCmd::Wake);
+    }
+
+    pub fn initial_slim(&self) -> f32 {
+        self.shared
+            .tube_settings
+            .lock()
+            .map(|t| t.slim)
+            .unwrap_or(1.0)
+    }
+}
+
+/// Non-blocking poll on the audio thread to pick up newly loaded `.nam` banks and settings.
+/// Returns `true` if either the active bank or tube settings changed.
+fn poll_tube_stage(shared: &Arc<SharedState>, tube: &mut TubeStage) -> bool {
+    let mut changed = false;
+    if let Ok(mut slot) = shared.pending_tube_bank.try_lock() {
+        if let Some(next_bank) = slot.take() {
+            let prev = tube.swap_bank(next_bank);
+            if let Some(old_bank) = prev {
+                // Drop old model bank off the audio loop to avoid real-time deallocation jitter.
+                thread::spawn(move || drop(old_bank));
+            }
+            changed = true;
+        }
+    }
+    if let Ok(ts) = shared.tube_settings.try_lock() {
+        let next = *ts;
+        if next != tube.settings() {
+            tube.apply_settings(next);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn sync_tube_status_snapshot(
+    shared: &Arc<SharedState>,
+    tube: &TubeStage,
+    direct_source: bool,
+    sample_rate: u32,
+) {
+    let loading = shared.tube_loading.load(Ordering::Acquire);
+    if loading {
+        return;
+    }
+    let last_error = shared.tube_last_error.lock().ok().and_then(|e| e.clone());
+    let (state, message) = if let Some(ref err) = last_error {
+        ("error".to_string(), format!("加载失败：{err}"))
+    } else if let Some(info) = tube.active_model() {
+        if direct_source && tube.settings().enabled {
+            (
+                "bypass_direct".to_string(),
+                format!("源码直通已旁路（模型 {}）", info.display_name),
+            )
+        } else if tube.non_finite_tripped() {
+            (
+                "error".to_string(),
+                "模型输出出现非有限值，已自动旁路保护".to_string(),
+            )
+        } else if info.expected_sample_rate != sample_rate {
+            (
+                "bypass_rate".to_string(),
+                format!(
+                    "采样率不匹配已旁路：源 {:.1} kHz ≠ 模型 {:.1} kHz",
+                    sample_rate as f64 / 1000.0,
+                    info.expected_sample_rate as f64 / 1000.0
+                ),
+            )
+        } else if tube.settings().enabled {
+            let mode = if tube.settings().loudness_normalize && info.loudness_dbfs.is_some() {
+                format!("Norm {:+.1} dB", info.norm_compensation_db)
+            } else {
+                "Raw".to_string()
+            };
+            (
+                "ready".to_string(),
+                format!(
+                    "运行中：{} · {:.1} kHz · {}",
+                    info.display_name,
+                    info.expected_sample_rate as f64 / 1000.0,
+                    mode
+                ),
+            )
+        } else {
+            (
+                "ready".to_string(),
+                format!(
+                    "已就绪（未开启）：{} · {:.1} kHz · {}",
+                    info.display_name,
+                    info.expected_sample_rate as f64 / 1000.0,
+                    info.architecture
+                ),
+            )
+        }
+    } else {
+        ("no_model".to_string(), "未加载 .nam 模型".to_string())
+    };
+
+    if let Ok(mut s) = shared.snapshot.lock() {
+        s.tube_status.active_model = tube.active_model().cloned();
+        s.tube_status.loading = false;
+        s.tube_status.state = state;
+        s.tube_status.message = message;
+        s.tube_status.last_error = last_error;
+    }
+}
+
+#[inline]
+fn process_dsp_and_tube(
+    dsp: &mut DspChain,
+    tube: &mut TubeStage,
+    buf: &mut [f32],
+) -> (f32, f32) {
+    if dsp.settings().direct_source {
+        return dsp.process_f32(buf);
+    }
+    dsp.process_pre_eq_f32(buf);
+    tube.process_f32(buf);
+    dsp.process_post_eq_f32(buf)
 }
 
 #[inline]
@@ -303,8 +535,13 @@ fn mark_stopped(shared: &Arc<SharedState>) {
 
 fn engine_loop(rx: Receiver<EngineCmd>, shared: Arc<SharedState>) {
     let mut pending_play: Option<PlayRequest> = None;
+    let mut tube = TubeStage::new(48_000);
 
     loop {
+        if poll_tube_stage(&shared, &mut tube) {
+            let cur_direct = shared.dsp_settings.lock().map(|d| d.direct_source).unwrap_or(false);
+            sync_tube_status_snapshot(&shared, &tube, cur_direct, 48_000);
+        }
         if shared.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
@@ -354,9 +591,9 @@ fn engine_loop(rx: Receiver<EngineCmd>, shared: Arc<SharedState>) {
         shared.seek_target_ms.store(u64::MAX, Ordering::SeqCst);
 
         let result = if DsdReader::is_dsd_path(&req.path) {
-            play_dsd_track(&req, &shared, &rx, &mut pending_play)
+            play_dsd_track(&req, &shared, &rx, &mut pending_play, &mut tube)
         } else {
-            play_pcm_track(&req, &shared, &rx, &mut pending_play)
+            play_pcm_track(&req, &shared, &rx, &mut pending_play, &mut tube)
         };
 
         if shared.shutdown_flag.load(Ordering::Acquire) {
@@ -480,10 +717,17 @@ fn drain_stop_or_play_cmds(
 }
 
 #[inline]
-fn dsp_requires_pcm(dsp: DspSettings) -> bool {
+fn tube_wants_pcm(shared: &Arc<SharedState>) -> bool {
+    let enabled = shared.tube_settings.lock().map(|t| t.enabled).unwrap_or(false);
+    enabled && shared.tube_has_model.load(Ordering::Acquire)
+}
+
+#[inline]
+fn dsp_requires_pcm(dsp: DspSettings, tube_needed: bool) -> bool {
     !dsp.direct_source
         && (dsp.vinyl_enabled
             || dsp.eq.enabled
+            || tube_needed
             || (dsp.hf_restore.enabled && !dsp.hf_restore.auto_lossy_only))
 }
 
@@ -502,7 +746,7 @@ fn effective_pcm_dsp_rate(src_sr: u32, is_lossy: bool, dsp: DspSettings) -> u32 
     }
 }
 
-fn format_dsp_chain_label(dsp: DspSettings, is_lossy: bool) -> String {
+fn format_dsp_chain_label(dsp: DspSettings, is_lossy: bool, tube: &TubeStage) -> String {
     if dsp.direct_source {
         return "Direct Source".to_string();
     }
@@ -522,6 +766,9 @@ fn format_dsp_chain_label(dsp: DspSettings, is_lossy: bool) -> String {
             dsp.vinyl_intensity.short_label()
         ));
     }
+    if let Some(tube_lbl) = tube.signal_path_label(dsp.direct_source) {
+        parts.push(tube_lbl);
+    }
     if dsp.eq.enabled {
         parts.push("10-Band EQ".into());
     }
@@ -533,26 +780,24 @@ fn format_dsp_chain_label(dsp: DspSettings, is_lossy: bool) -> String {
 }
 
 fn build_pcm_signal_path(
-    codec: &str,
-    src_sr: u32,
+    info: &PcmInfo,
     dsp_sr: u32,
-    src_bits: u16,
-    is_lossy: bool,
     dsp: DspSettings,
+    tube: &TubeStage,
     stream: &ActiveStreamInfo,
 ) -> String {
-    let up_tag = if dsp_sr > src_sr {
+    let up_tag = if dsp_sr > info.sample_rate {
         format!("  →  2× {:.1}kHz", dsp_sr as f64 / 1000.0)
     } else {
         String::new()
     };
     format!(
         "{} {:.1}kHz/{}bit{}  →  {}  →  {}",
-        codec,
-        src_sr as f64 / 1000.0,
-        src_bits,
+        info.codec_name,
+        info.sample_rate as f64 / 1000.0,
+        info.bits_per_sample,
         up_tag,
-        format_dsp_chain_label(dsp, is_lossy),
+        format_dsp_chain_label(dsp, info.is_lossy, tube),
         stream.format_label
     )
 }
@@ -562,6 +807,7 @@ fn build_dsd_pcm_signal_path(
     dsd_mhz: f64,
     pcm_rate: u32,
     dsp: DspSettings,
+    tube: &TubeStage,
     stream: &ActiveStreamInfo,
     fallback_note: Option<&str>,
 ) -> String {
@@ -570,7 +816,7 @@ fn build_dsd_pcm_signal_path(
         codec_label,
         dsd_mhz,
         pcm_rate as f64 / 1000.0,
-        format_dsp_chain_label(dsp, false),
+        format_dsp_chain_label(dsp, false, tube),
         stream.format_label
     );
     if let Some(note) = fallback_note {
@@ -586,6 +832,7 @@ fn play_pcm_track(
     shared: &Arc<SharedState>,
     rx: &Receiver<EngineCmd>,
     pending_play: &mut Option<PlayRequest>,
+    tube: &mut TubeStage,
 ) -> Result<bool, String> {
     let path = &req.path;
     let start_ms = req.start_ms;
@@ -603,6 +850,9 @@ fn play_pcm_track(
     let mut dsp = DspChain::new(dsp_rate);
     dsp.set_source_is_lossy(info.is_lossy);
     dsp.apply_settings(init_dsp);
+    tube.configure(dsp_rate);
+    let _ = poll_tube_stage(shared, tube);
+    sync_tube_status_snapshot(shared, tube, init_dsp.direct_source, dsp_rate);
 
     // Branch 1: ASIO PCM output
     if out_cfg.backend == OutputBackend::Asio {
@@ -626,12 +876,10 @@ fn play_pcm_track(
             if let Ok(mut s) = shared.snapshot.lock() {
                 s.active_stream = Some(stream_info.clone());
                 s.signal_path = build_pcm_signal_path(
-                    &info.codec_name,
-                    info.sample_rate,
+                    &info,
                     dsp_rate,
-                    info.bits_per_sample,
-                    info.is_lossy,
                     init_dsp,
+                    tube,
                     &stream_info,
                 );
             }
@@ -646,8 +894,10 @@ fn play_pcm_track(
                 if drain_stop_or_play_cmds(rx, pending_play, shared) {
                     break;
                 }
+                let tube_changed = poll_tube_stage(shared, tube);
                 let latest_dsp = *shared.dsp_settings.lock().unwrap();
-                if latest_dsp != dsp.settings() {
+                let dsp_changed = latest_dsp != dsp.settings();
+                if dsp_changed || tube_changed {
                     if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_dsp)
                         != dsp_rate
                     {
@@ -663,14 +913,13 @@ fn play_pcm_track(
                         break;
                     }
                     dsp.apply_settings(latest_dsp);
+                    sync_tube_status_snapshot(shared, tube, latest_dsp.direct_source, dsp_rate);
                     if let Ok(mut s) = shared.snapshot.lock() {
                         s.signal_path = build_pcm_signal_path(
-                            &info.codec_name,
-                            info.sample_rate,
+                            &info,
                             dsp_rate,
-                            info.bits_per_sample,
-                            info.is_lossy,
                             latest_dsp,
+                            tube,
                             &stream_info,
                         );
                     }
@@ -680,6 +929,7 @@ fn play_pcm_track(
                     let _ = decoder.seek_ms(seek);
                     pre_upsampler.reset();
                     dsp.reset();
+                    tube.reset();
                     asio.flush_sync();
                     base_ms = seek;
                     frames_played = 0;
@@ -694,6 +944,10 @@ fn play_pcm_track(
                     {
                         if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
+                        }
+                        if poll_tube_stage(shared, tube) {
+                            let cur = *shared.dsp_settings.lock().unwrap();
+                            sync_tube_status_snapshot(shared, tube, cur.direct_source, dsp_rate);
                         }
                         let latest_p = *shared.dsp_settings.lock().unwrap();
                         if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_p)
@@ -715,6 +969,7 @@ fn play_pcm_track(
                             let _ = decoder.seek_ms(seek_p);
                             pre_upsampler.reset();
                             dsp.reset();
+                            tube.reset();
                             asio.flush_sync();
                             base_ms = seek_p;
                             frames_played = 0;
@@ -738,7 +993,7 @@ fn play_pcm_track(
                     dsp_buf.clear();
                     pre_upsampler.flush(&mut dsp_buf);
                     if !dsp_buf.is_empty() {
-                        let _ = dsp.process_f32(&mut dsp_buf);
+                        let _ = process_dsp_and_tube(&mut dsp, tube, &mut dsp_buf);
                         let mut offset = 0;
                         while offset < dsp_buf.len() && !shared.stop_flag.load(Ordering::Acquire) {
                             let pushed = prod.push_slice(&dsp_buf[offset..]);
@@ -755,7 +1010,7 @@ fn play_pcm_track(
                 if dsp_buf.is_empty() {
                     continue;
                 }
-                let (pl, pr) = dsp.process_f32(&mut dsp_buf);
+                let (pl, pr) = process_dsp_and_tube(&mut dsp, tube, &mut dsp_buf);
                 let mut offset = 0;
                 while offset < dsp_buf.len() && !shared.stop_flag.load(Ordering::Acquire) {
                     if shared.pause_flag.load(Ordering::Acquire)
@@ -816,12 +1071,10 @@ fn play_pcm_track(
         s.active_stream = Some(stream_info.clone());
         s.last_error = fallback_msg;
         s.signal_path = build_pcm_signal_path(
-            &info.codec_name,
-            info.sample_rate,
+            &info,
             dsp_rate,
-            info.bits_per_sample,
-            info.is_lossy,
             init_dsp,
+            tube,
             &stream_info,
         );
     }
@@ -840,8 +1093,10 @@ fn play_pcm_track(
         if drain_stop_or_play_cmds(rx, pending_play, shared) {
             break;
         }
+        let tube_changed = poll_tube_stage(shared, tube);
         let latest_dsp = *shared.dsp_settings.lock().unwrap();
-        if latest_dsp != dsp.settings() {
+        let dsp_changed = latest_dsp != dsp.settings();
+        if dsp_changed || tube_changed {
             if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_dsp) != dsp_rate {
                 let cur_pos = clamp_pos(
                     base_ms + (frames_played * 1000) / out_rate.max(1) as u64,
@@ -855,14 +1110,13 @@ fn play_pcm_track(
                 break;
             }
             dsp.apply_settings(latest_dsp);
+            sync_tube_status_snapshot(shared, tube, latest_dsp.direct_source, dsp_rate);
             if let Ok(mut s) = shared.snapshot.lock() {
                 s.signal_path = build_pcm_signal_path(
-                    &info.codec_name,
-                    info.sample_rate,
+                    &info,
                     dsp_rate,
-                    info.bits_per_sample,
-                    info.is_lossy,
                     latest_dsp,
+                    tube,
                     &stream_info,
                 );
             }
@@ -872,6 +1126,7 @@ fn play_pcm_track(
             let _ = decoder.seek_ms(seek);
             pre_upsampler.reset();
             dsp.reset();
+            tube.reset();
             resampler.reset();
             pending_f32.clear();
             base_ms = seek;
@@ -887,6 +1142,10 @@ fn play_pcm_track(
             {
                 if drain_stop_or_play_cmds(rx, pending_play, shared) {
                     break;
+                }
+                if poll_tube_stage(shared, tube) {
+                    let cur = *shared.dsp_settings.lock().unwrap();
+                    sync_tube_status_snapshot(shared, tube, cur.direct_source, dsp_rate);
                 }
                 let latest_p = *shared.dsp_settings.lock().unwrap();
                 if effective_pcm_dsp_rate(info.sample_rate, info.is_lossy, latest_p) != dsp_rate {
@@ -906,6 +1165,7 @@ fn play_pcm_track(
                     let _ = decoder.seek_ms(seek_p);
                     pre_upsampler.reset();
                     dsp.reset();
+                    tube.reset();
                     resampler.reset();
                     pending_f32.clear();
                     base_ms = seek_p;
@@ -944,7 +1204,7 @@ fn play_pcm_track(
                 dsp_buf.clear();
                 pre_upsampler.flush(&mut dsp_buf);
                 if !dsp_buf.is_empty() {
-                    let (pl, pr) = dsp.process_f32(&mut dsp_buf);
+                    let (pl, pr) = process_dsp_and_tube(&mut dsp, tube, &mut dsp_buf);
                     if pl > peak_l {
                         peak_l = pl;
                     }
@@ -961,7 +1221,7 @@ fn play_pcm_track(
             if dsp_buf.is_empty() {
                 continue;
             }
-            let (pl, pr) = dsp.process_f32(&mut dsp_buf);
+            let (pl, pr) = process_dsp_and_tube(&mut dsp, tube, &mut dsp_buf);
             if pl > peak_l {
                 peak_l = pl;
             }
@@ -1003,6 +1263,7 @@ fn play_dsd_track(
     shared: &Arc<SharedState>,
     rx: &Receiver<EngineCmd>,
     pending_play: &mut Option<PlayRequest>,
+    tube: &mut TubeStage,
 ) -> Result<bool, String> {
     let path = &req.path;
     let start_ms = req.start_ms;
@@ -1024,7 +1285,7 @@ fn play_dsd_track(
     let want_dop =
         out_cfg.dsd_mode == DsdOutputMode::DoP && out_cfg.backend != OutputBackend::WasapiShared;
     let want_bitperfect_dsd = want_native_asio || want_dop;
-    let switched_for_dsp = want_bitperfect_dsd && dsp_requires_pcm(init_dsp);
+    let switched_for_dsp = want_bitperfect_dsd && dsp_requires_pcm(init_dsp, tube_wants_pcm(shared));
 
     // Mode 1: ASIO Native DSD (bypassed automatically when active DSP requires PCM)
     if want_native_asio && !switched_for_dsp {
@@ -1064,7 +1325,7 @@ fn play_dsd_track(
                         if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
-                        if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                        if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap(), tube_wants_pcm(shared)) {
                             let cur_pos = clamp_pos(
                                 base_ms
                                     + (bytes_per_ch_played * 8 * 1000)
@@ -1097,7 +1358,7 @@ fn play_dsd_track(
                                 if drain_stop_or_play_cmds(rx, pending_play, shared) {
                                     break;
                                 }
-                                if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                                if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap(), tube_wants_pcm(shared)) {
                                     let cur_pos = clamp_pos(
                                         base_ms
                                             + (bytes_per_ch_played * 8 * 1000)
@@ -1224,7 +1485,7 @@ fn play_dsd_track(
                     if drain_stop_or_play_cmds(rx, pending_play, shared) {
                         break;
                     }
-                    if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                    if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap(), tube_wants_pcm(shared)) {
                         let cur_pos = clamp_pos(
                             base_ms
                                 + (frames_played * 1000) / info.dop_sample_rate.max(1) as u64,
@@ -1256,7 +1517,7 @@ fn play_dsd_track(
                             if drain_stop_or_play_cmds(rx, pending_play, shared) {
                                 break;
                             }
-                            if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap()) {
+                            if dsp_requires_pcm(*shared.dsp_settings.lock().unwrap(), tube_wants_pcm(shared)) {
                                 let cur_pos = clamp_pos(
                                     base_ms
                                         + (frames_played * 1000)
@@ -1351,6 +1612,9 @@ fn play_dsd_track(
     let mut dsp = DspChain::new(target_pcm_rate);
     dsp.set_source_is_lossy(false);
     dsp.apply_settings(init_dsp);
+    tube.configure(target_pcm_rate);
+    let _ = poll_tube_stage(shared, tube);
+    sync_tube_status_snapshot(shared, tube, init_dsp.direct_source, target_pcm_rate);
 
     let dsp_auto_note = if switched_for_dsp {
         Some("DSP 自动切 PCM".to_string())
@@ -1395,6 +1659,7 @@ fn play_dsd_track(
                             dsd_mhz,
                             target_pcm_rate,
                             init_dsp,
+                            tube,
                             &stream_info,
                             note_text.as_deref(),
                         );
@@ -1410,9 +1675,12 @@ fn play_dsd_track(
                         if drain_stop_or_play_cmds(rx, pending_play, shared) {
                             break;
                         }
+                        let tube_changed = poll_tube_stage(shared, tube);
                         let latest_dsp = *shared.dsp_settings.lock().unwrap();
-                        if latest_dsp != dsp.settings() {
-                            if switched_for_dsp && !dsp_requires_pcm(latest_dsp) {
+                        if latest_dsp != dsp.settings() || tube_changed {
+                            if switched_for_dsp
+                                && !dsp_requires_pcm(latest_dsp, tube_wants_pcm(shared))
+                            {
                                 let cur_pos = clamp_pos(
                                     base_ms
                                         + (frames_played * 1000) / target_pcm_rate.max(1) as u64,
@@ -1426,12 +1694,19 @@ fn play_dsd_track(
                                 break;
                             }
                             dsp.apply_settings(latest_dsp);
+                            sync_tube_status_snapshot(
+                                shared,
+                                tube,
+                                latest_dsp.direct_source,
+                                target_pcm_rate,
+                            );
                             if let Ok(mut s) = shared.snapshot.lock() {
                                 s.signal_path = build_dsd_pcm_signal_path(
                                     codec_label,
                                     dsd_mhz,
                                     target_pcm_rate,
                                     latest_dsp,
+                                    tube,
                                     &stream_info,
                                     note_text.as_deref(),
                                 );
@@ -1442,6 +1717,7 @@ fn play_dsd_track(
                             let _ = reader.seek_ms(seek);
                             decimator.reset();
                             dsp.reset();
+                            tube.reset();
                             asio.flush_sync();
                             base_ms = seek;
                             frames_played = 0;
@@ -1462,6 +1738,7 @@ fn play_dsd_track(
                                     let _ = reader.seek_ms(seek_p);
                                     decimator.reset();
                                     dsp.reset();
+                                    tube.reset();
                                     asio.flush_sync();
                                     base_ms = seek_p;
                                     frames_played = 0;
@@ -1486,7 +1763,7 @@ fn play_dsd_track(
                         }
                         pcm_chunk.clear();
                         decimator.convert(&left, &right, &mut pcm_chunk);
-                        let (pl, pr) = dsp.process_f32(&mut pcm_chunk);
+                        let (pl, pr) = process_dsp_and_tube(&mut dsp, tube, &mut pcm_chunk);
                         if dsp.settings().direct_source {
                             for s in pcm_chunk.iter_mut() {
                                 *s = s.clamp(-1.0, 1.0);
@@ -1568,6 +1845,7 @@ fn play_dsd_track(
             dsd_mhz,
             target_pcm_rate,
             init_dsp,
+            tube,
             &stream_info,
             path_note.as_deref(),
         );
@@ -1588,9 +1866,10 @@ fn play_dsd_track(
         if drain_stop_or_play_cmds(rx, pending_play, shared) {
             break;
         }
+        let tube_changed = poll_tube_stage(shared, tube);
         let latest_dsp = *shared.dsp_settings.lock().unwrap();
-        if latest_dsp != dsp.settings() {
-            if switched_for_dsp && !dsp_requires_pcm(latest_dsp) {
+        if latest_dsp != dsp.settings() || tube_changed {
+            if switched_for_dsp && !dsp_requires_pcm(latest_dsp, tube_wants_pcm(shared)) {
                 let cur_pos = clamp_pos(
                     base_ms + (frames_played * 1000) / out_rate.max(1) as u64,
                     info.duration_ms,
@@ -1603,12 +1882,14 @@ fn play_dsd_track(
                 break;
             }
             dsp.apply_settings(latest_dsp);
+            sync_tube_status_snapshot(shared, tube, latest_dsp.direct_source, target_pcm_rate);
             if let Ok(mut s) = shared.snapshot.lock() {
                 s.signal_path = build_dsd_pcm_signal_path(
                     codec_label,
                     dsd_mhz,
                     target_pcm_rate,
                     latest_dsp,
+                    tube,
                     &stream_info,
                     path_note.as_deref(),
                 );
@@ -1619,6 +1900,7 @@ fn play_dsd_track(
             let _ = reader.seek_ms(seek);
             decimator.reset();
             dsp.reset();
+            tube.reset();
             resampler.reset();
             pending_f32.clear();
             base_ms = seek;
@@ -1640,6 +1922,7 @@ fn play_dsd_track(
                     let _ = reader.seek_ms(seek_p);
                     decimator.reset();
                     dsp.reset();
+                    tube.reset();
                     resampler.reset();
                     pending_f32.clear();
                     base_ms = seek_p;
@@ -1676,7 +1959,7 @@ fn play_dsd_track(
             }
             pcm_chunk.clear();
             decimator.convert(&left, &right, &mut pcm_chunk);
-            let (pl, pr) = dsp.process_f32(&mut pcm_chunk);
+            let (pl, pr) = process_dsp_and_tube(&mut dsp, tube, &mut pcm_chunk);
             // When direct_source bypasses DspChain's final limiter, clamp FIR Gibbs overshoot
             // before handing f32 audio to WASAPI Shared / resampler.
             if dsp.settings().direct_source {

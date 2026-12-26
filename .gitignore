@@ -8,3 +8,5 @@ skins/
 dist/
 *.exe
 *.msi
+*.nam
+models/

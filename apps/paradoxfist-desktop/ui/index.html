@@ -96,6 +96,7 @@
                 <button id="quick-direct" class="status-chip">源码直通 OFF</button>
                 <button id="quick-hf" class="status-chip">高频修复 OFF</button>
                 <button id="quick-vinyl" class="status-chip">黑胶引擎 OFF</button>
+                <button id="quick-tube" class="status-chip">胆机 NAM OFF</button>
                 <button id="quick-eq" class="status-chip">10段 EQ OFF</button>
               </div>
             </div>
@@ -274,6 +275,68 @@
                   <strong>Strong · 强力</strong>
                   <span>强化缺失频段重建（适合 128 kbps 及以下音源）</span>
                 </button>
+              </div>
+            </div>
+
+            <!-- NAM Tube Stage Card -->
+            <div class="card card-wide">
+              <div class="card-head">
+                <div>
+                  <h2>胆机音色插槽（NAM Tube Stage）</h2>
+                  <p class="card-sub">纯 Rust nam-rs 推理引擎 · 支持加载本地合规 .nam 胆机捕获模型（不含内置 300B 权重）</p>
+                </div>
+                <div class="eq-head-right">
+                  <label class="inline-check" title="开启后自动叠加 (-18 dBFS - 模型元数据响度) 补偿">
+                    <input type="checkbox" id="chk-tube-norm" checked />
+                    <span>响度归一 (-18 dBFS)</span>
+                  </label>
+                  <label class="switch">
+                    <input type="checkbox" id="chk-tube" />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="tube-toolbar">
+                <select id="sel-tube-model">
+                  <option value="">（请选择 models/ 目录中的 .nam 或点击导入）</option>
+                </select>
+                <button id="btn-tube-import" class="gold-solid-btn">导入 .nam</button>
+                <button id="btn-tube-refresh" class="gold-outline-btn">刷新目录</button>
+                <button id="btn-tube-clear" class="gold-outline-btn">卸载</button>
+              </div>
+              <div class="tube-status-bar" id="tube-status-bar">
+                <span class="tube-dot" id="tube-dot"></span>
+                <span id="tube-status-text">未加载 .nam 模型（采样率不匹配时自动旁路，源码直通 / Native DSD 保持直通）</span>
+              </div>
+              <div class="tube-params">
+                <label class="tube-slider-item">
+                  <div class="tube-slider-head">
+                    <span>输入驱动 (Input)</span>
+                    <span id="val-tube-in" class="gold-text">+0.0 dB</span>
+                  </div>
+                  <input id="rng-tube-in" type="range" min="-18" max="18" step="0.5" value="0" />
+                </label>
+                <label class="tube-slider-item">
+                  <div class="tube-slider-head">
+                    <span>输出电平 (Output)</span>
+                    <span id="val-tube-out" class="gold-text">+0.0 dB</span>
+                  </div>
+                  <input id="rng-tube-out" type="range" min="-18" max="18" step="0.5" value="0" />
+                </label>
+                <label class="tube-slider-item">
+                  <div class="tube-slider-head">
+                    <span>湿声混合 (Wet)</span>
+                    <span id="val-tube-wet" class="gold-text">100%</span>
+                  </div>
+                  <input id="rng-tube-wet" type="range" min="0" max="100" step="1" value="100" />
+                </label>
+                <label class="tube-slider-item">
+                  <div class="tube-slider-head">
+                    <span>轻/重档位 (Slim)</span>
+                    <span id="val-tube-slim" class="gold-text">1.00</span>
+                  </div>
+                  <input id="rng-tube-slim" type="range" min="0" max="1" step="0.05" value="1" />
+                </label>
               </div>
             </div>
 

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/paradoxfist-dsp",
+    "crates/paradoxfist-tube",
     "crates/paradoxfist-decode",
     "crates/paradoxfist-output",
     "crates/paradoxfist-library",

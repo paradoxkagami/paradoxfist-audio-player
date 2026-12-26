@@ -17,6 +17,7 @@ directories = "5"
 ringbuf = "0.4"
 base64 = "0.22"
 paradoxfist-dsp = { path = "../../../crates/paradoxfist-dsp" }
+paradoxfist-tube = { path = "../../../crates/paradoxfist-tube" }
 paradoxfist-decode = { path = "../../../crates/paradoxfist-decode" }
 paradoxfist-output = { path = "../../../crates/paradoxfist-output" }
 paradoxfist-library = { path = "../../../crates/paradoxfist-library" }
