@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "paradoxfist-decode"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "symphonia",
@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "paradoxfist-desktop"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "paradoxfist-dsp"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "nam-rs",
  "rubato",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "paradoxfist-library"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "lofty",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "paradoxfist-output"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "paradoxfist-dsp",
