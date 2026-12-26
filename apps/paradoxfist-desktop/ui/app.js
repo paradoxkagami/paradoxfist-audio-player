@@ -37,6 +37,15 @@ let dspState = {
   vinyl_enabled: false,
   vinyl_mode: "Standard",
   vinyl_intensity: "Warm",
+  tube: {
+    enabled: false,
+    drive_db: 0.0,
+    output_db: 0.0,
+    wet: 0.5,
+    normalize: true,
+    dc_blocker: true,
+    slim_light: false,
+  },
   eq: {
     enabled: false,
     gains_db: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -44,6 +53,12 @@ let dspState = {
   },
   volume: 1.0,
 };
+
+let tubeModels = [];
+let tubeActiveModel = null;
+let tubeActiveLabel = "Off";
+let tubeStatus = "idle";
+let tubeError = null;
 
 let latestSnapshot = null;
 let cassetteAngle = 0;
@@ -347,6 +362,8 @@ function syncDspControlsUI() {
   document.getElementById("chk-hf-auto-lossy").checked = dspState.hf_restore.auto_lossy_only;
   document.getElementById("chk-hf-upsample").checked = Boolean(dspState.hf_restore.upsample_2x);
   document.getElementById("chk-vinyl").checked = dspState.vinyl_enabled;
+  const chkTube = document.getElementById("chk-tube");
+  if (chkTube) chkTube.checked = Boolean(dspState.tube && dspState.tube.enabled);
   document.getElementById("chk-eq").checked = dspState.eq.enabled;
   document.getElementById("chk-auto-preamp").checked = dspState.eq.auto_preamp;
 
@@ -361,6 +378,12 @@ function syncDspControlsUI() {
   document.querySelectorAll("#vinyl-intensity .intensity-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.intensity === dspState.vinyl_intensity);
   });
+
+  const tubeGrid = document.getElementById("tube-controls-grid");
+  if (tubeGrid) {
+    tubeGrid.classList.toggle("dsp-disabled", dspState.direct_source);
+  }
+  syncTubeControlsUI();
 
   const qDirect = document.getElementById("quick-direct");
   qDirect.classList.toggle("on", dspState.direct_source);
@@ -380,6 +403,15 @@ function syncDspControlsUI() {
     ? `黑胶 · ${dspState.vinyl_mode} (${intLbl})`
     : "黑胶引擎 OFF";
 
+  const qTube = document.getElementById("quick-tube");
+  if (qTube) {
+    const tubeActive = Boolean(dspState.tube && dspState.tube.enabled && !dspState.direct_source && tubeActiveModel);
+    qTube.classList.toggle("on", tubeActive);
+    qTube.textContent = tubeActive
+      ? `胆机 · ${Math.round((dspState.tube.wet || 0) * 100)}%`
+      : "胆机模拟 OFF";
+  }
+
   const qEq = document.getElementById("quick-eq");
   const eqActive = dspState.eq.enabled && !dspState.direct_source;
   qEq.classList.toggle("on", eqActive);
@@ -387,6 +419,109 @@ function syncDspControlsUI() {
 
   const volSlider = document.getElementById("vol-slider");
   volSlider.disabled = dspState.direct_source;
+}
+
+function syncTubeControlsUI() {
+  const t = dspState.tube || {};
+  const wetPct = Math.round((t.wet ?? 0.5) * 100);
+  const drive = Number(t.drive_db ?? 0);
+  const out = Number(t.output_db ?? 0);
+
+  const rngWet = document.getElementById("rng-tube-wet");
+  if (rngWet) rngWet.value = String(wetPct);
+  const valWet = document.getElementById("tube-wet-val");
+  if (valWet) valWet.textContent = `${wetPct}%`;
+
+  const rngDrive = document.getElementById("rng-tube-drive");
+  if (rngDrive) rngDrive.value = String(drive);
+  const valDrive = document.getElementById("tube-drive-val");
+  if (valDrive) valDrive.textContent = `${drive > 0 ? "+" : ""}${drive.toFixed(1)} dB`;
+
+  const rngOut = document.getElementById("rng-tube-out");
+  if (rngOut) rngOut.value = String(out);
+  const valOut = document.getElementById("tube-out-val");
+  if (valOut) valOut.textContent = `${out > 0 ? "+" : ""}${out.toFixed(1)} dB`;
+
+  const chkNorm = document.getElementById("chk-tube-norm");
+  if (chkNorm) chkNorm.checked = t.normalize !== false;
+  const chkDc = document.getElementById("chk-tube-dc");
+  if (chkDc) chkDc.checked = t.dc_blocker !== false;
+  const chkSlim = document.getElementById("chk-tube-slim");
+  if (chkSlim) {
+    chkSlim.checked = Boolean(t.slim_light);
+    chkSlim.disabled = !(tubeActiveModel && tubeActiveModel.slimmable);
+  }
+
+  const sel = document.getElementById("sel-tube-model");
+  if (sel) {
+    const prevKey = sel.dataset.renderedKey || "";
+    const nextKey = tubeModels.map((m) => m.path).join("|") + "::" + (tubeActiveModel ? tubeActiveModel.path : "");
+    if (prevKey !== nextKey) {
+      sel.dataset.renderedKey = nextKey;
+      sel.textContent = "";
+      if (tubeModels.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "未发现 .nam 模型 — 点击右侧导入…";
+        sel.appendChild(opt);
+      } else {
+        tubeModels.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.path;
+          const cabTag = m.includes_cab ? " [含箱体]" : "";
+          opt.textContent = `${m.file_name} (${m.display_name}${cabTag})`;
+          sel.appendChild(opt);
+        });
+        if (tubeActiveModel) {
+          sel.value = tubeActiveModel.path;
+        }
+      }
+    }
+  }
+
+  const metaEl = document.getElementById("tube-meta-info");
+  if (metaEl) {
+    metaEl.classList.remove("loaded", "fallback");
+    if (tubeStatus === "loading") {
+      metaEl.textContent = "正在后台加载并预热 .nam 模型（左右独立双单声道状态）...";
+    } else if (tubeStatus === "error" && tubeError) {
+      metaEl.classList.add("fallback");
+      metaEl.textContent = `✗ 加载失败：${tubeError}`;
+    } else if (tubeActiveModel) {
+      metaEl.classList.add("loaded");
+      const srK = (tubeActiveModel.expected_sample_rate / 1000).toFixed(0);
+      const loud =
+        typeof tubeActiveModel.loudness_dbfs === "number"
+          ? `响度 ${tubeActiveModel.loudness_dbfs.toFixed(1)} dBFS`
+          : "无响度元数据";
+      const slim = tubeActiveModel.slimmable
+        ? `A2 Slimmable (${tubeActiveModel.submodels}档)`
+        : tubeActiveModel.architecture;
+      const cab = tubeActiveModel.includes_cab
+        ? " · ⚠ 含箱体 IR (amp_cab，建议适度降低干湿比)"
+        : " · 纯功放/前级";
+      metaEl.textContent = `✓ ${tubeActiveModel.display_name} · ${slim} · ${srK} kHz · ${loud}${cab}`;
+    } else {
+      metaEl.classList.add("fallback");
+      metaEl.textContent = "未加载 .nam 模型 — 将合规 .nam 放入 nam/ 目录或点击「导入 .nam…」";
+    }
+  }
+
+  const badgeEl = document.getElementById("tube-active-badge");
+  const tubeOn = Boolean(dspState.tube && dspState.tube.enabled && !dspState.direct_source && tubeActiveModel);
+  if (badgeEl) {
+    badgeEl.classList.toggle("active", tubeOn);
+    if (dspState.direct_source) {
+      badgeEl.textContent = "源码直通旁路";
+    } else if (tubeOn) {
+      badgeEl.textContent =
+        tubeActiveLabel && tubeActiveLabel !== "Off"
+          ? tubeActiveLabel
+          : `NAM Ready (${Math.round((dspState.tube.wet ?? 0.5) * 100)}%)`;
+    } else {
+      badgeEl.textContent = "OFF";
+    }
+  }
 }
 
 async function loadDevices() {
@@ -619,7 +754,22 @@ async function pollSnapshot() {
     // Play/Pause icon
     document.getElementById("btn-play").textContent = snap.state === "Playing" ? "❚❚" : "▶";
 
-    // Signal Path Bar
+    // Signal Path Bar & NAM Tube live status
+    if (Array.isArray(snap.tube_models)) {
+      tubeModels = snap.tube_models;
+    }
+    if (snap.tube_active_model !== undefined) {
+      tubeActiveModel = snap.tube_active_model;
+    }
+    if (typeof snap.tube_active_label === "string") {
+      tubeActiveLabel = snap.tube_active_label;
+    }
+    if (typeof snap.tube_status === "string") {
+      tubeStatus = snap.tube_status;
+    }
+    tubeError = snap.tube_error || null;
+    syncTubeControlsUI();
+
     document.getElementById("signal-path").textContent = snap.signal_path || "Idle";
     const dot = document.getElementById("signal-dot");
     dot.className = "signal-dot";
@@ -1260,6 +1410,14 @@ async function bootstrap() {
     dspState.vinyl_enabled = !dspState.vinyl_enabled;
     pushDspSettings();
   });
+  const qTubeBtn = document.getElementById("quick-tube");
+  if (qTubeBtn) {
+    qTubeBtn.addEventListener("click", () => {
+      dspState.direct_source = false;
+      dspState.tube.enabled = !dspState.tube.enabled;
+      pushDspSettings();
+    });
+  }
   document.getElementById("quick-eq").addEventListener("click", () => {
     dspState.direct_source = false;
     dspState.eq.enabled = !dspState.eq.enabled;
@@ -1317,6 +1475,111 @@ async function bootstrap() {
       pushDspSettings();
     });
   });
+  // NAM Tube Amp controls
+  const chkTubeEl = document.getElementById("chk-tube");
+  if (chkTubeEl) {
+    chkTubeEl.addEventListener("change", (e) => {
+      dspState.tube.enabled = e.target.checked;
+      if (e.target.checked) dspState.direct_source = false;
+      pushDspSettings();
+    });
+  }
+  const selTubeModel = document.getElementById("sel-tube-model");
+  if (selTubeModel) {
+    selTubeModel.addEventListener("change", async (e) => {
+      const path = e.target.value;
+      if (!path) return;
+      tubeStatus = "loading";
+      syncTubeControlsUI();
+      try {
+        const info = await invoke("select_nam_model", { path });
+        tubeActiveModel = info;
+        tubeStatus = "ready";
+        tubeError = null;
+      } catch (err) {
+        tubeStatus = "error";
+        tubeError = String(err);
+      }
+      syncTubeControlsUI();
+    });
+  }
+  const btnPickNam = document.getElementById("btn-pick-nam");
+  if (btnPickNam) {
+    btnPickNam.addEventListener("click", async () => {
+      try {
+        const info = await invoke("pick_nam_file");
+        if (info) {
+          tubeActiveModel = info;
+          if (!tubeModels.some((m) => m.path.toLowerCase() === info.path.toLowerCase())) {
+            tubeModels.push(info);
+          }
+          tubeStatus = "ready";
+          tubeError = null;
+          dspState.tube.enabled = true;
+          dspState.direct_source = false;
+          pushDspSettings();
+        }
+      } catch (err) {
+        tubeStatus = "error";
+        tubeError = String(err);
+        syncTubeControlsUI();
+      }
+    });
+  }
+  const btnRefreshNam = document.getElementById("btn-refresh-nam");
+  if (btnRefreshNam) {
+    btnRefreshNam.addEventListener("click", async () => {
+      try {
+        tubeModels = await invoke("list_nam_models");
+        syncTubeControlsUI();
+      } catch (err) {
+        console.error("list_nam_models failed:", err);
+      }
+    });
+  }
+  const rngTubeWet = document.getElementById("rng-tube-wet");
+  if (rngTubeWet) {
+    rngTubeWet.addEventListener("input", (e) => {
+      dspState.tube.wet = parseInt(e.target.value, 10) / 100.0;
+      pushDspSettings();
+    });
+  }
+  const rngTubeDrive = document.getElementById("rng-tube-drive");
+  if (rngTubeDrive) {
+    rngTubeDrive.addEventListener("input", (e) => {
+      dspState.tube.drive_db = parseFloat(e.target.value);
+      pushDspSettings();
+    });
+  }
+  const rngTubeOut = document.getElementById("rng-tube-out");
+  if (rngTubeOut) {
+    rngTubeOut.addEventListener("input", (e) => {
+      dspState.tube.output_db = parseFloat(e.target.value);
+      pushDspSettings();
+    });
+  }
+  const chkTubeNorm = document.getElementById("chk-tube-norm");
+  if (chkTubeNorm) {
+    chkTubeNorm.addEventListener("change", (e) => {
+      dspState.tube.normalize = e.target.checked;
+      pushDspSettings();
+    });
+  }
+  const chkTubeDc = document.getElementById("chk-tube-dc");
+  if (chkTubeDc) {
+    chkTubeDc.addEventListener("change", (e) => {
+      dspState.tube.dc_blocker = e.target.checked;
+      pushDspSettings();
+    });
+  }
+  const chkTubeSlim = document.getElementById("chk-tube-slim");
+  if (chkTubeSlim) {
+    chkTubeSlim.addEventListener("change", (e) => {
+      dspState.tube.slim_light = e.target.checked;
+      pushDspSettings();
+    });
+  }
+
   document.getElementById("chk-eq").addEventListener("change", (e) => {
     dspState.eq.enabled = e.target.checked;
     if (e.target.checked) dspState.direct_source = false;
@@ -1425,8 +1688,16 @@ async function bootstrap() {
       ...dspState,
       ...initSnap.dsp,
       hf_restore: { ...dspState.hf_restore, ...(initSnap.dsp.hf_restore || {}) },
+      tube: { ...dspState.tube, ...(initSnap.dsp.tube || {}) },
       eq: { ...dspState.eq, ...(initSnap.dsp.eq || {}) },
     };
+  }
+  if (initSnap) {
+    tubeModels = Array.isArray(initSnap.tube_models) ? initSnap.tube_models : [];
+    tubeActiveModel = initSnap.tube_active_model || null;
+    tubeActiveLabel = initSnap.tube_active_label || "Off";
+    tubeStatus = initSnap.tube_status || "idle";
+    tubeError = initSnap.tube_error || null;
   }
   syncDspControlsUI();
   await loadTracks();

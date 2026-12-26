@@ -96,6 +96,7 @@
                 <button id="quick-direct" class="status-chip">源码直通 OFF</button>
                 <button id="quick-hf" class="status-chip">高频修复 OFF</button>
                 <button id="quick-vinyl" class="status-chip">黑胶引擎 OFF</button>
+                <button id="quick-tube" class="status-chip">胆机模拟 OFF</button>
                 <button id="quick-eq" class="status-chip">10段 EQ OFF</button>
               </div>
             </div>
@@ -274,6 +275,73 @@
                   <strong>Strong · 强力</strong>
                   <span>强化缺失频段重建（适合 128 kbps 及以下音源）</span>
                 </button>
+              </div>
+            </div>
+
+            <!-- NAM Tube Amplifier Simulator Card -->
+            <div class="card card-wide" id="tube-card">
+              <div class="card-head">
+                <div>
+                  <div class="tube-title-row">
+                    <h2>胆机模拟（NAM 电子管神经引擎）</h2>
+                    <span id="tube-active-badge" class="tube-badge">OFF</span>
+                  </div>
+                  <p class="card-sub">纯 Rust MIT nam-rs 实时推理 · 支持用户自备外部 .nam 捕获（300B / KT88 等）· 自动 48 kHz 抗混叠桥接 + 5 Hz DC 阻断</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="chk-tube" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="tube-model-row">
+                <select id="sel-tube-model" class="tube-select">
+                  <option value="">未发现 .nam 模型 — 点击右侧导入…</option>
+                </select>
+                <button id="btn-pick-nam" class="gold-outline-btn">导入 .nam…</button>
+                <button id="btn-refresh-nam" class="gold-outline-btn">刷新</button>
+              </div>
+              <div id="tube-meta-info" class="tube-model-status">将合规 .nam 模型放入 nam/ 目录或点击「导入 .nam…」加载（本软件不内置第三方权重）</div>
+
+              <div class="tube-controls-grid" id="tube-controls-grid">
+                <div class="tube-slider-block">
+                  <div class="tube-slider-head">
+                    <span>干湿混合 (Wet / Dry)</span>
+                    <strong id="tube-wet-val">50%</strong>
+                  </div>
+                  <input type="range" id="rng-tube-wet" min="0" max="100" step="1" value="50" />
+                </div>
+
+                <div class="tube-slider-block">
+                  <div class="tube-slider-head">
+                    <span>输入驱动 (Drive)</span>
+                    <strong id="tube-drive-val">0.0 dB</strong>
+                  </div>
+                  <input type="range" id="rng-tube-drive" min="-12" max="12" step="0.5" value="0" />
+                </div>
+
+                <div class="tube-slider-block">
+                  <div class="tube-slider-head">
+                    <span>输出电平 (Output Trim)</span>
+                    <strong id="tube-out-val">0.0 dB</strong>
+                  </div>
+                  <input type="range" id="rng-tube-out" min="-12" max="12" step="0.5" value="0" />
+                </div>
+
+                <div class="tube-checks-row">
+                  <label class="inline-check">
+                    <input type="checkbox" id="chk-tube-norm" checked />
+                    <span>自动响度归一 (-18 dBFS)</span>
+                  </label>
+                  <label class="inline-check">
+                    <input type="checkbox" id="chk-tube-dc" checked />
+                    <span>5 Hz DC 直流阻断</span>
+                  </label>
+                  <label class="inline-check">
+                    <input type="checkbox" id="chk-tube-slim" />
+                    <span>A2 轻量省电档 (Slim)</span>
+                  </label>
+                </div>
               </div>
             </div>
 

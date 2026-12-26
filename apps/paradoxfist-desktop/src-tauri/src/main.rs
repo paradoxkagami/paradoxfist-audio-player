@@ -13,6 +13,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use paradoxfist_dsp::nam_tube::NamModelInfo;
 use paradoxfist_dsp::DspSettings;
 use paradoxfist_library::db::LibraryDb;
 use paradoxfist_library::scanner::scan_directory;
@@ -275,6 +276,38 @@ fn set_dsp_settings(settings: DspSettings, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+fn list_nam_models(state: State<'_, AppState>) -> Vec<NamModelInfo> {
+    state.engine.refresh_nam_models()
+}
+
+#[tauri::command]
+async fn select_nam_model(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<NamModelInfo, String> {
+    state.engine.load_nam_model_from_path(PathBuf::from(path))
+}
+
+#[tauri::command]
+async fn pick_nam_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<NamModelInfo>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter("Neural Amp Modeler (*.nam)", &["nam"])
+        .blocking_pick_file();
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let path = file
+        .into_path()
+        .map_err(|e| format!("Invalid NAM path: {e}"))?;
+    state.engine.load_nam_model_from_path(path).map(Some)
+}
+
+#[tauri::command]
 fn set_output_config(config: OutputConfig, state: State<'_, AppState>) {
     state.engine.update_output(config);
 }
@@ -424,6 +457,9 @@ fn main() {
             stop_playback,
             seek_to,
             set_dsp_settings,
+            list_nam_models,
+            select_nam_model,
+            pick_nam_file,
             set_output_config,
             toggle_fullscreen,
             set_fullscreen,

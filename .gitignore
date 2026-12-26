@@ -5,6 +5,9 @@ apps/paradoxfist-desktop/src-tauri/gen/
 *.db-wal
 *.db-shm
 skins/
+nam/
+dsp/
 dist/
 *.exe
 *.msi
+*.nam

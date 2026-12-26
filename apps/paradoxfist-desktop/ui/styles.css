@@ -992,6 +992,112 @@ select:focus {
   color: var(--text-muted);
 }
 
+/* NAM Tube Amp Simulator Card */
+.tube-title-row {
+  display: flex;
+  align-items: center;
+  gap: calc(8px * var(--ui-scale));
+  flex-wrap: wrap;
+}
+
+.tube-badge {
+  font-size: calc(10px * var(--ui-scale));
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  padding: calc(2px * var(--ui-scale)) calc(8px * var(--ui-scale));
+  border-radius: calc(12px * var(--ui-scale));
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.tube-badge.active {
+  background: rgba(212, 175, 55, 0.22);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.tube-model-row {
+  display: flex;
+  gap: calc(8px * var(--ui-scale));
+  align-items: center;
+  margin-bottom: calc(8px * var(--ui-scale));
+}
+
+.tube-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.tube-model-status {
+  font-size: calc(11px * var(--ui-scale));
+  color: var(--text-muted);
+  background: #101016;
+  border: 1px solid var(--border);
+  border-radius: calc(7px * var(--ui-scale));
+  padding: calc(7px * var(--ui-scale)) calc(10px * var(--ui-scale));
+}
+
+.tube-model-status.loaded {
+  border-color: rgba(212, 175, 55, 0.4);
+  color: var(--gold-bright);
+}
+
+.tube-model-status.fallback {
+  border-color: rgba(255, 180, 70, 0.35);
+  color: #e6c280;
+}
+
+.tube-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: calc(12px * var(--ui-scale));
+  margin-top: calc(10px * var(--ui-scale));
+}
+
+.tube-controls-grid.dsp-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.tube-slider-block {
+  background: #101016;
+  border: 1px solid var(--border);
+  border-radius: calc(8px * var(--ui-scale));
+  padding: calc(9px * var(--ui-scale)) calc(11px * var(--ui-scale));
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--ui-scale));
+}
+
+.tube-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: calc(11.5px * var(--ui-scale));
+  color: var(--text-muted);
+}
+
+.tube-slider-head strong {
+  color: var(--gold-bright);
+  font-size: calc(12px * var(--ui-scale));
+}
+
+.tube-slider-block input[type="range"] {
+  width: 100%;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.tube-checks-row {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(16px * var(--ui-scale));
+  align-items: center;
+  padding-top: calc(2px * var(--ui-scale));
+}
+
 /* Signal Path Bar */
 .signal-bar {
   height: calc(32px * var(--ui-scale));
